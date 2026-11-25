@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, watch, nextTick } from 'vue'
+import { inject, provide, ref, watch, nextTick, type Ref } from 'vue'
 import type { FileNode } from '@yarc/shared'
 
 defineOptions({ name: 'FileTree' })
@@ -41,14 +41,13 @@ const loadExpandedPaths = () => {
   }
 }
 
-const persistExpandedPath = (path: string, isExpanded: boolean) => {
-  const next = loadExpandedPaths()
-  if (isExpanded) next.add(path)
-  else next.delete(path)
-  localStorage.setItem('yarc_workspace_expanded_dirs', JSON.stringify(Array.from(next)))
+// All recursive levels share one expansion set. Previously every directory
+// instance parsed and rewrote the full localStorage record on file selection.
+const expanded = inject<Ref<Set<string>> | undefined>('yarc-file-tree-expanded', undefined) ?? ref<Set<string>>(loadExpandedPaths())
+provide('yarc-file-tree-expanded', expanded)
+const persistExpandedPaths = () => {
+  localStorage.setItem('yarc_workspace_expanded_dirs', JSON.stringify(Array.from(expanded.value)))
 }
-
-const expanded = ref<Set<string>>(loadExpandedPaths())
 
 watch(
   () => props.selectedPath,
@@ -69,7 +68,7 @@ watch(
     if (!added.length) return
 
     expanded.value = next
-    for (const path of added) persistExpandedPath(path, true)
+    persistExpandedPaths()
   },
   { immediate: true },
 )
@@ -86,10 +85,7 @@ const requestExpandedDirectories = () => {
 // Expanded paths persist across reloads, so an already-expanded directory may
 // need to be fetched as soon as its shallow node appears in the tree.
 watch(
-  () => [
-    ...props.nodes.map((node) => `${node.path}:${node.type}:${node.children === undefined ? 'unloaded' : 'loaded'}`),
-    ...Array.from(expanded.value).map((path) => `expanded:${path}`),
-  ],
+  [() => props.nodes, expanded],
   requestExpandedDirectories,
   { immediate: true },
 )
@@ -136,7 +132,7 @@ const toggle = (node: FileNode) => {
   if (willExpand) next.add(node.path)
   else next.delete(node.path)
   expanded.value = next
-  persistExpandedPath(node.path, willExpand)
+  persistExpandedPaths()
   if (willExpand && node.children === undefined && !isLoading(node)) emit('expand', node)
 }
 

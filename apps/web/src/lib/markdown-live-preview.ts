@@ -12,6 +12,7 @@ interface PreviewBlock {
 interface LivePreviewState {
   blocks: PreviewBlock[]
   references: string
+  active: number[]
   decorations: DecorationSet
 }
 
@@ -114,9 +115,24 @@ function collectBlocks(state: EditorState) {
   return { blocks, references: references.join('\n') }
 }
 
-function decorate(state: EditorState, blocks: PreviewBlock[], references: string) {
-  return Decoration.set(blocks.filter(block => !state.selection.ranges.some(range =>
-    range.from <= block.to && range.to >= block.from)).map(block =>
+function activeBlocks(state: EditorState, blocks: PreviewBlock[]) {
+  const active = new Set<number>()
+  for (const range of state.selection.ranges) {
+    let low = 0
+    let high = blocks.length
+    while (low < high) {
+      const mid = (low + high) >>> 1
+      if (blocks[mid].to < range.from) low = mid + 1
+      else high = mid
+    }
+    for (let index = low; index < blocks.length && blocks[index].from <= range.to; index++) active.add(index)
+  }
+  return [...active].sort((a, b) => a - b)
+}
+
+function decorate(blocks: PreviewBlock[], references: string, active: number[]) {
+  const excluded = new Set(active)
+  return Decoration.set(blocks.filter((_, index) => !excluded.has(index)).map(block =>
     // Inclusive block boundaries avoid phantom text lines on both sides of
     // each widget. Real blank source lines remain untouched and editable.
     Decoration.replace({ widget: new MarkdownBlockWidget(block.source, references), block: true, inclusive: true })
@@ -126,13 +142,19 @@ function decorate(state: EditorState, blocks: PreviewBlock[], references: string
 export const markdownLivePreviewState = StateField.define<LivePreviewState>({
   create(state) {
     const { blocks, references } = collectBlocks(state)
-    return { blocks, references, decorations: decorate(state, blocks, references) }
+    const active = activeBlocks(state, blocks)
+    return { blocks, references, active, decorations: decorate(blocks, references, active) }
   },
   update(value, transaction) {
     if (!transaction.docChanged && !transaction.selection && !transaction.reconfigured) return value
     const { blocks, references } = transaction.docChanged || transaction.reconfigured
       ? collectBlocks(transaction.state) : value
-    return { blocks, references, decorations: decorate(transaction.state, blocks, references) }
+    const active = activeBlocks(transaction.state, blocks)
+    // Typing navigation inside one source block does not change any widget.
+    // Avoid rebuilding every decoration in a long document per cursor move.
+    if (blocks === value.blocks && references === value.references
+      && active.length === value.active.length && active.every((index, at) => index === value.active[at])) return value
+    return { blocks, references, active, decorations: decorate(blocks, references, active) }
   },
   provide: field => EditorView.decorations.from(field, value => value.decorations),
 })

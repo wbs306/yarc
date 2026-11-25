@@ -27,6 +27,16 @@ test('keeps the active block as source and renders inactive headings, paragraphs
   assert.equal(state.doc.toString(), doc)
 })
 
+test('cursor movement within a source block reuses the existing decorations', () => {
+  let state = create('# Title\n\nfirst paragraph\n\nsecond paragraph\n', 10)
+  const previous = state.field(markdownLivePreviewState)
+  state = state.update({ selection: { anchor: 15 } }).state
+  assert.equal(state.field(markdownLivePreviewState), previous)
+  state = state.update({ selection: { anchor: state.doc.length - 2 } }).state
+  assert.notEqual(state.field(markdownLivePreviewState), previous)
+  assert.ok(widgets(state).some(widget => widget.source === 'first paragraph'))
+})
+
 test('lists and GFM tables render as whole blocks; formulas spanning CommonMark blocks fall back to source', () => {
   const state = create('# Title\n\n- first\n- second\n\n| a | b |\n| - | - |\n| 1 | 2 |\n\n$$\nx+1\n---\ny-1\n$$\n\ntail\n')
   const sources = widgets(state).map(widget => widget.source)

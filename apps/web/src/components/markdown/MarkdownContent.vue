@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue'
+import 'katex/dist/katex.min.css'
 import { renderMarkdown, renderMarkdownWithSourceMap, renderMarkdownBlocks, type MarkdownRenderBlock } from '@/lib/markdown'
 import { markdownBlockDom as vMarkdownBlocks } from '@/lib/markdown-block-dom'
 import { isPaperReferenceUrl, parsePaperReference } from '@/lib/paper-reference'

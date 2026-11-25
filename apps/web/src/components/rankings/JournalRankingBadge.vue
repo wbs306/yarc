@@ -1,41 +1,43 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
+import type { PaperRanking } from '@yarc/shared'
 import { useApi } from '@/composables/useApi'
 
 const props = defineProps<{
   journalName?: string
   venueName?: string
+  rankings?: PaperRanking | null
 }>()
 
 const api = useApi()
 
-const rankings = ref<{
+const fetchedRankings = ref<{
   ccf: string | null
   sci: string | null
 }>({ ccf: null, sci: null })
 
+const rankings = computed(() => props.rankings ?? fetchedRankings.value)
 const loading = ref(false)
 
-const fetchRankings = async () => {
+// Library/search APIs already return rankings, including explicit null ranks.
+// Only older/external results without that field need a fallback request.
+watch(() => [props.journalName, props.venueName, props.rankings] as const, async (_, __, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  fetchedRankings.value = { ccf: null, sci: null }
+  loading.value = false
   const name = props.journalName || props.venueName
-  if (!name) {
-    rankings.value = { ccf: null, sci: null }
-    return
-  }
-
+  if (props.rankings || !name) return
   loading.value = true
   try {
     const data = await api.getRankings(name)
-    rankings.value = { ccf: data.ccf || null, sci: data.sci || null }
-  } catch (err) {
-    console.error('Failed to fetch rankings:', err)
-    rankings.value = { ccf: null, sci: null }
+    if (current) fetchedRankings.value = { ccf: data.ccf || null, sci: data.sci || null }
+  } catch {
+    // Missing ranking data must not block rendering the paper.
   } finally {
-    loading.value = false
+    if (current) loading.value = false
   }
-}
-
-watch(() => [props.journalName, props.venueName], fetchRankings, { immediate: true })
+}, { immediate: true })
 
 const getRankingColor = (ranking: string | null) => {
   if (!ranking) return 'var(--color-text-muted)'

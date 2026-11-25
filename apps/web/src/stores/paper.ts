@@ -61,15 +61,24 @@ export const usePaperStore = defineStore('paper', () => {
     position: { x: number; y: number }
   } | null>(null)
 
-  const fetchPapers = async (params?: { category?: string; q?: string; field?: string; page?: number; limit?: number }) => {
+  const paperRequests = new Map<string, Promise<void>>()
+  let activePaperRequestKey = ''
+  const fetchPapers = (params?: { category?: string; q?: string; field?: string; page?: number; limit?: number }): Promise<void> => {
+    const key = JSON.stringify(params || {})
+    activePaperRequestKey = key
     loading.value = true
-    try {
-      const res = await api.getPapers(params)
+    const pending = paperRequests.get(key)
+    if (pending) return pending
+    const request = api.getPapers(params).then(res => {
+      if (key !== activePaperRequestKey) return
       papers.value = res.papers
       total.value = res.total
-    } finally {
-      loading.value = false
-    }
+    }).finally(() => {
+      paperRequests.delete(key)
+      if (key === activePaperRequestKey) loading.value = false
+    })
+    paperRequests.set(key, request)
+    return request
   }
 
   const fetchPaper = async (id: string) => {
@@ -106,9 +115,8 @@ export const usePaperStore = defineStore('paper', () => {
         if (evt.type === 'paper-status' && evt.paperId) {
           refreshPaperStatus(evt.paperId)
         }
-        if (evt.type === 'library-changed') {
-          fetchPapers({ limit: 500 }).catch(() => {})
-        }
+        // PapersPage coalesces library/category notifications into one refresh.
+        // Fetching here as well would download and replace the same list twice.
       } catch { /* ignore parse errors */ }
     }
     source.onerror = () => {

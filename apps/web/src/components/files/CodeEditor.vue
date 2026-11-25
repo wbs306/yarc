@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import 'katex/dist/katex.min.css'
 import { EditorState, EditorSelection, Compartment } from '@codemirror/state'
 import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor } from '@codemirror/view'
 import * as Y from 'yjs'
@@ -744,9 +745,13 @@ function buildExtensions() {
     markdownLiveConf.of(markdownLiveExtension()),
     EditorView.updateListener.of((update) => {
       if (update.docChanged) {
-        const value = update.state.doc.toString()
-        if (value !== props.modelValue) emit('update:modelValue', value)
-        scheduleMinimapDraw()
+        // The LiveFile Y.Text observer already publishes collaborative changes
+        // to the parent. Do not flatten that same document a second time here.
+        if (!props.collabYText) {
+          const value = update.state.doc.toString()
+          if (value !== props.modelValue) emit('update:modelValue', value)
+        }
+        scheduleMinimapDraw(true)
       }
       if (update.docChanged || update.selectionSet) {
         updateCursorStats(update.state)
@@ -797,15 +802,25 @@ const minimapLineColor = (line: string, colors: string[]) => {
 }
 
 let minimapFrame: number | undefined
+let minimapTimer: number | undefined
 let minimapResizeObserver: ResizeObserver | undefined
 
-function scheduleMinimapDraw() {
+function scheduleMinimapDraw(afterInput = false) {
+  if (minimapTimer !== undefined) window.clearTimeout(minimapTimer)
+  minimapTimer = undefined
   if (minimapFrame !== undefined) window.cancelAnimationFrame(minimapFrame)
-  minimapFrame = window.requestAnimationFrame(() => {
-    minimapFrame = undefined
-    drawMinimap()
-    updateMinimapViewport()
-  })
+  minimapFrame = undefined
+  const schedule = () => {
+    minimapFrame = window.requestAnimationFrame(() => {
+      minimapFrame = undefined
+      drawMinimap()
+      updateMinimapViewport()
+    })
+  }
+  // Canvas sampling is not part of the keystroke's critical path. Scroll thumb
+  // updates remain frame-synchronous and do not repaint the document canvas.
+  if (afterInput) minimapTimer = window.setTimeout(() => { minimapTimer = undefined; schedule() }, 120)
+  else schedule()
 }
 
 function drawMinimap() {
@@ -942,7 +957,7 @@ onMounted(() => {
     state: EditorState.create({ doc: props.collabYText?.toString() ?? props.modelValue, extensions: buildExtensions() }),
   })
   view.value.scrollDOM.addEventListener('scroll', handleEditorScroll, { passive: true })
-  minimapResizeObserver = new ResizeObserver(scheduleMinimapDraw)
+  minimapResizeObserver = new ResizeObserver(() => scheduleMinimapDraw())
   if (minimap.value) minimapResizeObserver.observe(minimap.value)
   scheduleMinimapDraw()
   updateCursorStats(view.value.state)
@@ -1048,6 +1063,7 @@ onBeforeUnmount(() => {
   themeObserver?.disconnect()
   minimapResizeObserver?.disconnect()
   if (minimapFrame !== undefined) window.cancelAnimationFrame(minimapFrame)
+  if (minimapTimer !== undefined) window.clearTimeout(minimapTimer)
   if (scrollFrame !== undefined) window.cancelAnimationFrame(scrollFrame)
   window.removeEventListener('pointermove', onMinimapPointerMove)
   window.removeEventListener('pointerup', onMinimapPointerUp)

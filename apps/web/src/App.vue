@@ -1,15 +1,21 @@
 <script setup lang="ts">
-import { watch } from 'vue'
+import { defineAsyncComponent, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useThemeStore } from '@/stores/theme'
 import { usePaperStore } from '@/stores/paper'
+import { usePaperReferenceStore } from '@/stores/paperReference'
 import ConfirmDialog from '@/components/ui/ConfirmDialog.vue'
-import PaperReferenceDialog from '@/components/papers/PaperReferenceDialog.vue'
+const PaperReferenceDialog = defineAsyncComponent(() => import('@/components/papers/PaperReferenceDialog.vue'))
 
 const theme = useThemeStore()
 const paperStore = usePaperStore()
 
 const route = useRoute()
+const references = usePaperReferenceStore()
+const referencesVisited = ref(false)
+// Keep nested import dialogs and their background job polling alive after the
+// popover closes, but do not load any of this UI on the first application visit.
+watch(() => references.open, open => { if (open) referencesVisited.value = true }, { immediate: true })
 watch(() => !!route.name && route.name !== 'login', (authenticatedPage) => {
   if (!authenticatedPage) return
   void theme.loadRemote()
@@ -26,7 +32,7 @@ watch(() => !!route.name && route.name !== 'login', (authenticatedPage) => {
     </div>
   </router-view>
   <ConfirmDialog />
-  <PaperReferenceDialog />
+  <PaperReferenceDialog v-if="referencesVisited" />
 </template>
 
 <style scoped>

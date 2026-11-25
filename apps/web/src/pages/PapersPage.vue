@@ -49,21 +49,22 @@ import type {
   ReparsePaperInfo,
 } from '@yarc/shared'
 
-import ChatPanel from '@/components/chat/ChatPanel.vue'
 import FileTree from '@/components/files/FileTree.vue'
-import UploadDialog from '@/components/papers/UploadDialog.vue'
 import TopSearchBar from '@/components/search/TopSearchBar.vue'
-import SaveToCategoryDialog from '@/components/search/SaveToCategoryDialog.vue'
-import ImportToLibraryDialog from '@/components/search/ImportToLibraryDialog.vue'
 import JournalRankingBadge from '@/components/rankings/JournalRankingBadge.vue'
 import Modal from '@/components/ui/Modal.vue'
-import MarkdownContent from '@/components/markdown/MarkdownContent.vue'
+import VirtualList from '@/components/ui/VirtualList.vue'
 import Select from '@/components/ui/Select.vue'
 import SortControl, { type SortOption } from '@/components/ui/SortControl.vue'
 import ProjectNavigation from '@/components/projects/ProjectNavigation.vue'
 import WorkbenchTabs from '@/components/layout/WorkbenchTabs.vue'
 import ToolIcon from '@/components/ui/ToolIcon.vue'
 
+const ChatPanel = defineAsyncComponent(() => import('@/components/chat/ChatPanel.vue'))
+const MarkdownContent = defineAsyncComponent(() => import('@/components/markdown/MarkdownContent.vue'))
+const UploadDialog = defineAsyncComponent(() => import('@/components/papers/UploadDialog.vue'))
+const SaveToCategoryDialog = defineAsyncComponent(() => import('@/components/search/SaveToCategoryDialog.vue'))
+const ImportToLibraryDialog = defineAsyncComponent(() => import('@/components/search/ImportToLibraryDialog.vue'))
 const ProjectWorkspaceTools = defineAsyncComponent(() => import('@/components/projects/ProjectWorkspaceTools.vue'))
 const HistoryCompareEditor = defineAsyncComponent(() => import('@/components/projects/HistoryCompareEditor.vue'))
 const PdfViewer = defineAsyncComponent(() => import('@/components/pdf/PdfViewer.vue'))
@@ -151,9 +152,11 @@ const sidebarMode = ref<'library' | 'files' | 'settings' | 'ieee' | 'projects'>(
 // Mount hidden workspaces only after their first visit, then retain form state.
 const settingsVisited = ref(false)
 const ieeeVisited = ref(false)
+const filesVisited = ref(false)
 watch(sidebarMode, (mode) => {
   if (mode === 'settings') settingsVisited.value = true
   if (mode === 'ieee') ieeeVisited.value = true
+  if (mode === 'files') filesVisited.value = true
 }, { immediate: true })
 const isProjectMode = computed(() => route.name === 'projects' || route.name === 'project-workspace' || route.name === 'project-settings')
 const projectResource = ref<CurrentChatResource | null>(null)
@@ -287,6 +290,7 @@ const loadRecentWorkspaceFiles = (): WorkspaceRecentFile[] => {
 }
 
 const workspaceFiles = ref<FileNode[]>([])
+const workspaceFilesLoaded = ref(false)
 const workspaceDirectoryLoading = ref<Set<string>>(new Set())
 const workspaceDirectoryLoads = new Map<string, Promise<boolean>>()
 let workspaceFilesRefreshTimer: number | null = null
@@ -1389,6 +1393,7 @@ const resetWorkspaceScope = () => {
   }
   void liveFiles.releaseAll()
   workspaceFiles.value = []
+  workspaceFilesLoaded.value = false
   workspaceFilesStale = true
   workspaceTreeFromCache.value = false
   selectedWorkspaceFile.value = null
@@ -1441,6 +1446,7 @@ const loadWorkspaceFiles = async (silent = false) => {
     if (generation !== workspaceLoadGeneration) return
     const previousTree = workspaceTreeFromCache.value ? [] : workspaceFiles.value
     workspaceFiles.value = mergeWorkspaceTree(res.files, previousTree)
+    workspaceFilesLoaded.value = true
     workspaceFilesStale = false
     workspaceTreeFromCache.value = false
     void putOfflineWorkspaceTree(workspaceFiles.value, cacheKey)
@@ -1453,6 +1459,7 @@ const loadWorkspaceFiles = async (silent = false) => {
     if (generation !== workspaceLoadGeneration) return
     if (cachedTree?.files && Array.isArray(cachedTree.files)) {
       workspaceFiles.value = cachedTree.files as FileNode[]
+      workspaceFilesLoaded.value = true
       workspaceTreeFromCache.value = true
       if (selectedWorkspacePath.value) {
         selectedWorkspaceFile.value = findWorkspaceNode(workspaceFiles.value, selectedWorkspacePath.value) || selectedWorkspaceFile.value
@@ -1700,7 +1707,7 @@ const setSidebarMode = (mode: 'library' | 'files' | 'settings' | 'ieee' | 'proje
   if (route.fullPath !== router.resolve(target).fullPath) {
     router.replace(target).catch(() => {})
   }
-  if (mode === 'files' && !filesLoading.value && (!workspaceFiles.value.length || workspaceFilesStale)) void loadWorkspaceFilesAndRestore()
+  if (mode === 'files' && !filesLoading.value && (!workspaceFilesLoaded.value || workspaceFilesStale)) void loadWorkspaceFilesAndRestore()
   if (mode === 'ieee' && !ieeeJournalPreferences.value.journals.length && !ieeeJournalLoading.value) {
     void loadIeeeJournalPreferences()
   }
@@ -2458,7 +2465,7 @@ watch(
       }
       void projectsStore.fetchLatexTargets(projectId).catch(() => {})
       if (!projectsStore.projects.length && !projectsStore.loading) void projectsStore.fetchProjects().catch(() => {})
-      if (!filesLoading.value && (!workspaceFiles.value.length || workspaceFilesStale)) void loadWorkspaceFilesAndRestore()
+      if (!filesLoading.value && (!workspaceFilesLoaded.value || workspaceFilesStale)) void loadWorkspaceFilesAndRestore()
     } else if (name === 'projects') {
       projectResource.value = null
       setSidebarMode('projects')
@@ -2534,6 +2541,9 @@ const editingNoteContent = ref('')
 const showSaveToCategory = ref(false)
 const papersToSave = ref<any[]>([])
 const showImportToLibrary = ref(false)
+const importDialogVisited = ref(false)
+// Closing the modal must not tear down its import-job polling fallback.
+watch(showImportToLibrary, open => { if (open) importDialogVisited.value = true })
 const papersToImport = ref<any[]>([])
 const searchCategories = ref<any[]>([])
 const selectedSearchCategory = ref<string | null>(initialLibraryView?.kind === 'search_category' ? initialLibraryView.id : null)
@@ -2832,7 +2842,9 @@ const selectCategory = (id: string | null) => {
   persistLibraryView({ kind: 'category', id })
   // Category changes also act as an explicit refresh. This recovers cleanly if
   // a background import completed while its SSE event was missed or delayed.
-  void refreshLibrary().catch(() => {})
+  // Filter the already-loaded library immediately. Coalesce rapid category
+  // clicks rather than rebuilding the entire list after every network response.
+  refreshLibrarySoon()
 }
 
 const getPaperRankings = (paper: any): { ccf: string | null; sci: string | null } => ({
@@ -2921,8 +2933,8 @@ const filteredPapers = computed(() => {
   let list = paperStore.papers
   if (selectedCategory.value === '__uncategorized') list = list.filter((paper) => !paper.categoryId)
   else if (selectedCategory.value) {
-    const ids = categoryDescendantIds(selectedCategory.value)
-    list = list.filter((paper) => paper.categoryId && ids.includes(paper.categoryId))
+    const ids = new Set(categoryDescendantIds(selectedCategory.value))
+    list = list.filter((paper) => paper.categoryId && ids.has(paper.categoryId))
   }
 
   const q = query.value.trim().toLowerCase()
@@ -3337,15 +3349,18 @@ onMounted(async () => {
   const savedChat = Number.parseInt(localStorage.getItem('yarc-chat-width') || '', 10)
   if (Number.isFinite(savedChat)) chatWidth.value = clampPanelWidth(savedChat, CHAT_MIN_WIDTH)
 
+  // Models and IEEE configuration must not hold up restoring a library view.
+  void chatStore.fetchModels()
+  const ieeeReady = loadIeeeJournalPreferences()
   await Promise.all([
-    paperStore.fetchPapers({ limit: 500 }),
+    paperStore.fetchPapers({ limit: 500 }).catch(() => {}),
     api.getCategories().then((res) => { categories.value = res.categories }).catch(() => {}),
-    chatStore.fetchModels(),
     fetchSearchCategories(),
-    loadIeeeJournalPreferences(),
+    ...(initialLibraryView?.kind === 'ieee_journal' ? [ieeeReady] : []),
   ])
 
-  if (route.name === 'home') await restorePersistedLibraryView()
+  if (route.name === 'home' && readPersistedLibraryView()?.kind === initialLibraryView?.kind
+    && readPersistedLibraryView()?.id === initialLibraryView?.id) await restorePersistedLibraryView()
 })
 
 onBeforeUnmount(() => {
@@ -4500,7 +4515,7 @@ const showSearchPaperPopup = (paper: any) => {
         <section v-if="isProjectMode && !isProjectWorkspace" key="project-navigation-panel" class="side-panel category-panel">
           <ProjectNavigation :workspace="false" :embedded="true" />
         </section>
-        <section v-else-if="!hasPaper || isTemporaryReader" :key="isProjectWorkspace ? 'project-workspace-panel' : `sidebar-${sidebarMode}`" class="side-panel category-panel">
+        <section v-else-if="!hasPaper || isTemporaryReader" :key="isProjectWorkspace ? `project-workspace-${projectWorkspaceId}` : 'workspace-navigation-panel'" class="side-panel category-panel">
           <div v-if="isProjectWorkspace" class="side-header project-workspace-header">
             <div class="project-workspace-switcher">
               <button class="project-back-btn" title="返回项目列表" @click="router.push('/projects')">←</button>
@@ -4521,8 +4536,7 @@ const showSearchPaperPopup = (paper: any) => {
             <button :class="{ active: projectPanel === 'history' }" @click="projectPanel = 'history'">历史</button>
           </nav>
 
-          <Transition name="panel" mode="out-in">
-          <div v-if="sidebarMode === 'library' || sidebarMode === 'ieee'" key="m-library" class="category-list" @contextmenu="openContextMenu($event)" @click="onCategoryListBlankClick">
+          <div v-show="sidebarMode === 'library' || sidebarMode === 'ieee'" key="m-library" class="category-list" @contextmenu="openContextMenu($event)" @click="onCategoryListBlankClick">
             <div class="section-divider">
               <span class="divider-text">文献库</span>
               <button class="add-search-cat-btn" @click.stop="addingToParentId = null" title="新建分类">
@@ -4701,7 +4715,7 @@ const showSearchPaperPopup = (paper: any) => {
           </div>
 
           <div
-            v-else-if="sidebarMode === 'files' && (!isProjectWorkspace || projectPanel === 'files')"
+            v-show="sidebarMode === 'files' && (!isProjectWorkspace || projectPanel === 'files')"
             key="m-files"
             class="category-list files-inline-list"
             :class="{ 'root-drop-target': workspaceRootDropActive }"
@@ -4722,13 +4736,14 @@ const showSearchPaperPopup = (paper: any) => {
             </div>
             <input ref="workspaceUploadInput" class="visually-hidden-input" type="file" multiple @change="handleWorkspaceUploadInput" />
             <div v-if="workspaceUploading" class="side-empty">正在上传文件…</div>
-            <div v-else-if="filesLoading" class="side-empty">正在加载文件…</div>
+            <div v-else-if="filesLoading && !workspaceFilesLoaded" class="side-empty">正在加载文件…</div>
             <div v-else-if="filesError && !workspaceFiles.length" class="side-empty error-text">{{ filesError }}</div>
             <template v-else>
               <div v-if="filesError" class="side-empty error-text">{{ filesError }}</div>
               <div v-if="workspaceTreeFromCache" class="side-empty workspace-offline-tree-note">离线模式：显示最近缓存的文件列表</div>
               <div v-if="!workspaceFiles.length" class="side-empty">暂无文件</div>
               <FileTree
+                v-if="filesVisited"
                 ref="fileTreeRef"
                 :nodes="workspaceFiles"
                 :selected-path="selectedWorkspacePath"
@@ -4747,7 +4762,7 @@ const showSearchPaperPopup = (paper: any) => {
             </template>
           </div>
 
-          <div v-else-if="isProjectWorkspace && projectPanel !== 'files'" :key="`m-project-tools-${projectPanel}`" class="project-sidebar-tools">
+          <div v-if="isProjectWorkspace && projectPanel !== 'files'" :key="`m-project-tools-${projectPanel}`" class="project-sidebar-tools">
             <ProjectWorkspaceTools
               :key="`${projectWorkspaceId}-${projectPanel}`"
               :project-id="projectWorkspaceId"
@@ -4758,7 +4773,7 @@ const showSearchPaperPopup = (paper: any) => {
             />
           </div>
 
-          <div v-else-if="sidebarMode === 'settings'" key="m-settings" class="category-list settings-inline-list">
+          <div v-show="sidebarMode === 'settings'" key="m-settings" class="category-list settings-inline-list">
             <button
               v-for="section in settingsSections"
               :key="section.id"
@@ -4773,8 +4788,6 @@ const showSearchPaperPopup = (paper: any) => {
               </svg>
             </button>
           </div>
-
-          </Transition>
 
           <!-- Context menu -->
           <Teleport to="body">
@@ -5298,10 +5311,9 @@ const showSearchPaperPopup = (paper: any) => {
             </div>
           </div>
 
-          <div class="paper-table" @scroll="onLibraryScroll">
+          <VirtualList :items="filteredPapers" class="paper-table" @scroll="onLibraryScroll">
+            <template #default="{ item: paper }">
             <div
-              v-for="paper in filteredPapers"
-              :key="paper.id"
               role="button"
               tabindex="0"
               class="paper-row"
@@ -5324,7 +5336,7 @@ const showSearchPaperPopup = (paper: any) => {
                 <p class="paper-authors">{{ paper.authors.slice(0, 1).join(', ') || '未知作者' }}{{ paper.year ? ` · ${paper.year}` : '' }}</p>
                 <div class="paper-meta">
                   <span v-if="paper.journal || paper.venue" class="paper-venue">{{ paper.journal || paper.venue }}</span>
-                  <JournalRankingBadge :journal-name="paper.journal" :venue-name="paper.venue" />
+                  <JournalRankingBadge :journal-name="paper.journal" :venue-name="paper.venue" :rankings="paper.rankings" />
                   <span v-if="paper.createdAt" class="paper-date">添加于 {{ new Date(paper.createdAt).toLocaleDateString() }}</span>
                 </div>
                 <div v-if="paper.tags?.length" class="paper-tags">
@@ -5363,12 +5375,15 @@ const showSearchPaperPopup = (paper: any) => {
               </div>
             </div>
 
+            </template>
+            <template #footer>
             <div v-if="isSearchCategoryView && loadingSearchPapers" class="library-empty">正在加载搜索收藏…</div>
             <div v-else-if="!isSearchCategoryView && paperStore.loading" class="library-empty">正在加载文献…</div>
             <div v-else-if="!filteredPapers.length" class="library-empty">
               {{ query ? '没有匹配的文献' : (isSearchCategoryView ? '当前搜索收藏暂无论文' : '当前分类暂无文献') }}
             </div>
-          </div>
+            </template>
+          </VirtualList>
         </section>
 
         <section v-show="!hasPaper && sidebarMode === 'files' && !workspaceIsPdf" class="paper-library workspace-panel">
@@ -5711,8 +5726,11 @@ const showSearchPaperPopup = (paper: any) => {
         v-show="isMobile ? mobileChat : true"
         class="app-chat"
         :class="{ 'mobile-drawer': isMobile, 'bg-active': !!theme.backgroundImage, closed: !isMobile && !chatOpen }"
-        :style="!isMobile ? { width: chatPanelWidth + 'px', minWidth: chatPanelWidth + 'px' } : {}"
+        :style="!isMobile ? { width: chatPanelWidth + 'px', minWidth: chatPanelWidth + 'px', '--chat-content-width': chatWidth + 'px' } : {}"
+        :inert="isMobile ? !mobileChat : !chatOpen"
+        :aria-hidden="isMobile ? !mobileChat : !chatOpen"
       >
+        <div class="app-chat-content">
         <ChatPanel
           :current-resource="currentChatResource"
           :current-resource-notice="currentChatResourceNotice"
@@ -5721,6 +5739,7 @@ const showSearchPaperPopup = (paper: any) => {
           @close="isMobile ? (mobileChat = false) : (chatOpen = false)"
           @open-file="openWorkspaceFileReference"
         />
+        </div>
       </aside>
     </div>
 
@@ -5752,11 +5771,13 @@ const showSearchPaperPopup = (paper: any) => {
       </template>
     </Modal>
     <SaveToCategoryDialog
+      v-if="showSaveToCategory"
       v-model="showSaveToCategory"
       :papers="papersToSave"
       @saved="handlePapersSaved"
     />
     <ImportToLibraryDialog
+      v-if="importDialogVisited"
       v-model="showImportToLibrary"
       :papers="papersToImport"
       @started="handleImportStarted"
@@ -6077,8 +6098,8 @@ const showSearchPaperPopup = (paper: any) => {
   border-right: 1px solid var(--color-border);
   flex-shrink: 0;
   transform: translateX(0);
-  transition: transform 180ms ease, width 180ms ease, min-width 180ms ease;
-  will-change: transform, width;
+  /* Width changes once, not on every animation frame. */
+  transition: transform 180ms ease;
   position: relative;
   z-index: 1;
 }
@@ -6215,22 +6236,34 @@ const showSearchPaperPopup = (paper: any) => {
   height: 100%;
 }
 
+/* Resize the workbench once and slide a fixed-width chat surface over it.
+   Animating flex widths used to reflow the editor, PDF and message history
+   throughout the entire transition. Hidden chat keeps its measured width. */
 .app-chat {
+  flex-shrink: 0;
+  position: relative;
+  z-index: 1;
+}
+.app-chat-content {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  width: var(--chat-content-width, 100%);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--color-bg-card);
   border-left: 1px solid var(--color-border);
-  flex-shrink: 0;
-  transform: translateX(0);
-  transition: transform 180ms ease, width 180ms ease, min-width 180ms ease;
-  will-change: transform, width;
-  position: relative;
-  z-index: 1;
+  transition: transform 180ms ease, visibility 0s;
 }
-.app-chat.closed {
-  pointer-events: none;
+.app-chat.closed { pointer-events: none; }
+.app-chat.closed .app-chat-content {
   transform: translateX(100%);
+  visibility: hidden;
+  transition: transform 180ms ease, visibility 0s 180ms;
+}
+@media (prefers-reduced-motion: reduce) {
+  .app-chat-content, .app-chat.closed .app-chat-content, .app-sidebar { transition: none; }
 }
 .resizer {
   width: 4px;
@@ -6242,7 +6275,7 @@ const showSearchPaperPopup = (paper: any) => {
 }
 .resizer:hover, .resizer.active { background: var(--color-primary-soft); }
 :global(body.resizing-panels) .app-sidebar,
-:global(body.resizing-panels) .app-chat {
+:global(body.resizing-panels) .app-chat-content {
   transition: none !important;
   will-change: auto;
 }
@@ -7778,7 +7811,7 @@ const showSearchPaperPopup = (paper: any) => {
 }
 
 :global(body[data-app-background="on"]) .app-sidebar.mobile-drawer,
-:global(body[data-app-background="on"]) .app-chat.mobile-drawer {
+:global(body[data-app-background="on"]) .app-chat.mobile-drawer .app-chat-content {
   background: rgba(var(--mask-rgb), var(--mask-opacity-card)) !important;
 }
 

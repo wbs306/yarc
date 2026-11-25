@@ -1,5 +1,6 @@
 import { createRouter, createWebHistory } from 'vue-router'
 import { installLastPageRestoration } from '@/lib/last-page'
+import { createSessionCheck } from '@/lib/session-check'
 
 const loadWorkbench = () => import('@/pages/PapersPage.vue')
 
@@ -65,6 +66,8 @@ async function hasValidSession(): Promise<boolean> {
   return false
 }
 
+const checkSession = createSessionCheck(hasValidSession)
+
 installLastPageRestoration(router, {
   getItem: key => localStorage.getItem(key),
   setItem: (key, value) => localStorage.setItem(key, value),
@@ -74,7 +77,9 @@ router.beforeEach(async (to) => {
   // Download public UI code while validating the session, not one RTT later.
   // Protected components and their requests still wait for the auth result.
   if (to.name !== 'login') void loadWorkbench().catch(() => {})
-  const loggedIn = await hasValidSession()
+  // Nearby workspace/tab switches need not wait for another network RTT.
+  // Login/logout and an API 401 clear the marker and force revalidation.
+  const loggedIn = await checkSession(to.name === 'login' || localStorage.getItem('yarc_auth') !== '1')
 
   if (to.name === 'login') {
     return loggedIn ? { name: 'home' } : true

@@ -130,11 +130,11 @@ body[data-app-background="on"] .app-header {
 
 /* Sidebar + chat: a touch heavier than the middle for separation */
 body[data-app-background="on"] .app-sidebar,
-body[data-app-background="on"] .app-chat {
+body[data-app-background="on"] .app-chat-content {
   background: rgba(var(--mask-rgb), var(--mask-opacity-side)) !important;
 }
 body[data-app-background="on"] .app-sidebar.mobile-drawer,
-body[data-app-background="on"] .app-chat.mobile-drawer {
+body[data-app-background="on"] .app-chat.mobile-drawer .app-chat-content {
   background: rgba(var(--mask-rgb), var(--mask-opacity-card)) !important;
 }
 

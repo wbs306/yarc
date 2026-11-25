@@ -6,7 +6,6 @@ import '@fontsource/jetbrains-mono/400.css'
 import '@fontsource/jetbrains-mono/500.css'
 import '@fontsource/jetbrains-mono/600.css'
 import '@fontsource/jetbrains-mono/700.css'
-import 'katex/dist/katex.min.css'
 import './styles/main.css'
 
 const PRELOAD_RELOAD_KEY = 'yarc_preload_reload_at'

@@ -176,6 +176,7 @@ watch(open, async value => {
   if (value) {
     onViewportChange()
     await nextTick()
+    if (!open.value) return
     document.addEventListener('pointerdown', onDocumentPointerDown)
     document.addEventListener('keydown', onDocumentKeydown)
     document.addEventListener('scroll', onDocumentScroll, true)
@@ -187,7 +188,7 @@ watch(open, async value => {
     document.removeEventListener('scroll', onDocumentScroll, true)
     window.removeEventListener('resize', onViewportChange)
   }
-})
+}, { immediate: true })
 
 onBeforeUnmount(() => {
   cancelAnimationFrame(anchorRaf)
@@ -235,7 +236,7 @@ onBeforeUnmount(() => {
             <div class="reference-badges">
               <span class="reference-badge" :class="{ local: isLocal }">{{ isLocal ? '本地论文' : '外部论文 · 尚未保存' }}</span>
               <span class="reference-badge muted">{{ sourceLabel }}</span>
-              <JournalRankingBadge :journal-name="paper.journal || undefined" :venue-name="paper.venue || undefined" />
+              <JournalRankingBadge :journal-name="paper.journal || undefined" :venue-name="paper.venue || undefined" :rankings="paper.rankings" />
             </div>
             <h3 class="reference-title">{{ paper.title }}</h3>
             <p class="reference-authors">{{ paper.authors?.join(', ') || '作者未知' }}</p>
