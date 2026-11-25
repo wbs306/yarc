@@ -389,7 +389,7 @@ pnpm db:generate
 - `papers/` PDF 存储目录
 - 根目录和 `.pi` 关键目录
 
-文件变更 watcher 会通过 SSE 发出 `files-changed`，只有 `AGENTS.md`、Pi settings/keybindings、prompt/skill/theme/extension 等实际被 Runtime 读取的资源变更时才触发 Pi 服务重载；普通工作区文件同步不会重建 Runtime。
+文件变更 watcher 会通过 SSE 发出 `files-changed`，只有 `AGENTS.md`、Pi settings/keybindings、prompt/skill/theme/extension 等实际被 Runtime 读取的资源变更时才触发 Pi 服务重载；普通工作区文件变更不会重建 Runtime。
 
 ## 环境变量
 

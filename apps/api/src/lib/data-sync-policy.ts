@@ -79,33 +79,6 @@ export const PROJECT_PI_RUNTIME_PATH_PREFIXES = [
   '.agents/skills/',
 ] as const
 
-export const DEFAULT_DATA_SYNC_EXCLUDE_PATTERNS = [
-  'node_modules',
-  '.git',
-  '.venv',
-  'venv',
-  '__pycache__',
-  '.cache',
-  '.pytest_cache',
-  '.mypy_cache',
-  '.ruff_cache',
-  '.pi/agent/sessions',
-  '.pi/agent/subagent-results',
-  '.pi/agent/runtime-streams',
-  '.project-history',
-  '.latex-builds',
-  '.yarc/latex-builds',
-  'generated/latex',
-  '.pi/auth.json',
-  '.pi/models.json',
-  '.pi/agent/auth.json',
-  '.pi/agent/models.json',
-  '.pi/agent/run-history.jsonl',
-  '.pi/agent/web-search.json',
-  '*.lock',
-  '.env / .env.*',
-] as const
-
 export const normalizeDataRelativePath = (value = '') => value
   .replace(/\\/g, '/')
   .replace(/^\/+|\/+$/g, '')
@@ -139,6 +112,7 @@ export const isDefaultIgnoredDataPath = (value: string) => {
   const name = basename(path)
   if (name.endsWith('.lock')) return true
   if (name === '.env' || (name.startsWith('.env.') && name !== '.env.example')) return true
+  // Do not surface unfinished downloads left behind by older versions.
   if (name.startsWith('.yarc-webdav-') && name.endsWith('.tmp')) return true
   return false
 }

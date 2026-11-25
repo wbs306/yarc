@@ -14,7 +14,7 @@ const waitFor = async (predicate: () => boolean, timeoutMs = 7_000) => {
   }
 }
 
-describe('data sync path policy', () => {
+describe('workspace data path policy', () => {
   it('watches useful .pi configuration while excluding generated and sensitive paths', () => {
     assert.equal(isDefaultIgnoredDataPath('.pi/agent/settings.json'), false)
     assert.equal(isDefaultIgnoredDataPath('.pi/agent/agents/reviewer.md'), false)
@@ -29,6 +29,7 @@ describe('data sync path policy', () => {
     assert.equal(isDefaultIgnoredDataPath('.latex-builds/job/out/main.synctex.gz'), true)
     assert.equal(isDefaultIgnoredDataPath('.yarc/latex-builds/job/out/main.synctex.gz'), true)
     assert.equal(isDefaultIgnoredDataPath('generated/latex/job/out/main.pdf'), true)
+    assert.equal(isDefaultIgnoredDataPath('works/.yarc-webdav-old-download.tmp'), true)
     assert.equal(isDefaultIgnoredDataPath('works/demo/src/index.ts'), false)
     assert.equal(isPiRuntimeResourcePath('AGENTS.md'), true)
     assert.equal(isPiRuntimeResourcePath('.pi/agent/settings.json'), true)
@@ -101,7 +102,7 @@ describe('DataChangeWatcher', () => {
     }
   })
 
-  it('suppresses the filesystem echo of a WebDAV write but observes a later user edit', async () => {
+  it('suppresses the filesystem echo of a live-file write but observes a later external edit', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'yarc-data-watcher-'))
     const watcher = new DataChangeWatcher(directory)
     const events: DataChangeEvent[] = []
@@ -110,14 +111,14 @@ describe('DataChangeWatcher', () => {
     try {
       await mkdir(join(directory, 'works'), { recursive: true })
       await watcher.start()
-      await writeFile(join(directory, 'works', 'synced.md'), 'remote version')
-      await watcher.publish({ path: 'works/synced.md', source: 'webdav' })
-      await waitFor(() => events.some(event => event.source === 'webdav'))
+      await writeFile(join(directory, 'works', 'note.md'), 'live editor version')
+      await watcher.publish({ path: 'works/note.md', source: 'live-file' })
+      await waitFor(() => events.some(event => event.source === 'live-file'))
       await new Promise(resolve => setTimeout(resolve, 250))
-      assert.equal(events.some(event => event.source === 'filesystem' && event.path === 'works/synced.md'), false)
+      assert.equal(events.some(event => event.source === 'filesystem' && event.path === 'works/note.md'), false)
 
-      await writeFile(join(directory, 'works', 'synced.md'), 'user edit after download')
-      await waitFor(() => events.some(event => event.source === 'filesystem' && event.path === 'works/synced.md'))
+      await writeFile(join(directory, 'works', 'note.md'), 'edited from disk')
+      await waitFor(() => events.some(event => event.source === 'filesystem' && event.path === 'works/note.md'))
     } finally {
       watcher.stop()
       await rm(directory, { recursive: true, force: true })

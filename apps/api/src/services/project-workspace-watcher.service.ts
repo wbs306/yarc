@@ -90,7 +90,7 @@ export class ProjectWorkspaceWatcherService {
     }
 
     if (!isYarcOwnedWrite(change)) {
-      // Filesystem/WebDAV changes are external. Project File API and LiveFile
+      // Direct filesystem changes are external. Project File API and LiveFile
       // already recorded their own autosave/manual/agent revision before
       // publishing into the DATA_DIR watcher; processing them again here would
       // incorrectly promote their pending checkpoint to `external`.

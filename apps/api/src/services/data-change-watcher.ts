@@ -5,7 +5,7 @@ import { config } from '../lib/config.js'
 import { isDefaultIgnoredDataPath, normalizeDataRelativePath } from '../lib/data-sync-policy.js'
 
 export type DataChangeKind = 'change' | 'delete'
-export type DataChangeSource = 'filesystem' | 'file-service' | 'live-file' | 'webdav'
+export type DataChangeSource = 'filesystem' | 'file-service' | 'live-file'
 
 export interface DataChangeEvent {
   path: string
@@ -364,5 +364,3 @@ export const getDataChangeWatcher = (rootDir = config.dataDir) => {
   }
   return watcher
 }
-
-export const dataChangeWatcher = getDataChangeWatcher()

@@ -10,7 +10,6 @@ import {
 import Select from '@/components/ui/Select.vue'
 import WechatSettings from './WechatSettings.vue'
 import ExtensionsSettings from './ExtensionsSettings.vue'
-import WebDavSettings from './WebDavSettings.vue'
 import EditorThemeSettings from './EditorThemeSettings.vue'
 
 const theme = useThemeStore()
@@ -2587,13 +2586,6 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
-    </section>
-
-    <!-- ================================================================
-         同步
-         ================================================================ -->
-    <section v-if="activeTab === 'sync'">
-      <WebDavSettings />
     </section>
 
     <!-- ================================================================

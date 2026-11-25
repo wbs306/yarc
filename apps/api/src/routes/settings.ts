@@ -29,9 +29,17 @@ import {
   normalizeIeeeJournalBrowserPreferences,
   readIeeeJournalBrowserPreferences,
 } from '../services/ieee-xplore.service.js'
-import { WEB_DAV_PRIVATE_SETTING_KEYS } from '../services/webdav-sync.service.js'
 
 const settings = new Hono()
+
+// Upgraded databases can still hold retired WebDAV settings, including credentials.
+// Keep them out of the generic settings API without modifying existing data.
+const RETIRED_SETTING_KEYS = new Set([
+  'webdav_sync_config',
+  'webdav_sync_secret',
+  'webdav_sync_manifest',
+  'webdav_sync_runtime',
+])
 
 const DEFAULT_THEME = {
   mode: 'light',
@@ -155,12 +163,11 @@ settings.get('/prompt-defaults', (c) => {
 
 // GET /api/settings
 settings.get('/', async (c) => {
-  const all = await prisma.setting.findMany()
+  const all = await prisma.setting.findMany({
+    where: { key: { notIn: ['password_hash', ...RETIRED_SETTING_KEYS] } },
+  })
   const result: Record<string, unknown> = {}
-  for (const s of all) {
-    if (s.key === 'password_hash' || WEB_DAV_PRIVATE_SETTING_KEYS.has(s.key)) continue
-    result[s.key] = s.value
-  }
+  for (const s of all) result[s.key] = s.value
   // Read from filesystem (seeded at startup, kept in sync by PUT handlers).
   // No ensureAgentWorkspace() here — it writes files and triggers SSE storms.
   result.summary_prompt = await readAgentSummaryPrompt()
@@ -878,8 +885,8 @@ settings.put('/ieee-journal-browser', async (c) => {
 // PUT /api/settings/:key — generic setting update (MUST be after all specific PUT routes)
 settings.put('/:key', async (c) => {
   const key = c.req.param('key')
-  if (WEB_DAV_PRIVATE_SETTING_KEYS.has(key)) {
-    return c.json({ error: { code: 'RESERVED_SETTING', message: '该设置只能通过 WebDAV 同步接口修改' } }, 400)
+  if (RETIRED_SETTING_KEYS.has(key)) {
+    return c.json({ error: { code: 'RESERVED_SETTING', message: '该设置已停用，不可修改' } }, 400)
   }
   const { value } = await c.req.json()
 

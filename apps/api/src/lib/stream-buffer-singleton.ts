@@ -45,7 +45,7 @@ if (typeof cleanupTimer.unref === 'function') cleanupTimer.unref()
 // Runtime journals are crash-recovery artifacts, not permanent conversation
 // data. Active runs rewrite their small file on commits and on a slow
 // heartbeat (StreamBuffer journalRefreshMs); abandoned/corrupt/temp
-// files age out without entering WebDAV synchronization.
+// files age out according to the journal retention setting.
 const journalCleanupTimer = setInterval(() => {
   runJournalStore.cleanupStale(config.piRuntimeJournalRetentionMs).catch(() => {})
 }, 60 * 60 * 1000)
