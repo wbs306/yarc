@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref, computed } from 'vue'
 import { useApi } from '@/composables/useApi'
 import { createClientId } from '@/lib/id'
+import { notifyInBackground } from '@/lib/desktop-notifications'
 import type { ChatThinkingLevel, ConversationModelSettings, CurrentChatResource, PiExtensionCommandInfo, PiTuiSurfaceState, ThinkingLevel } from '@yarc/shared'
 
 export interface ChatSegment { type: 'text' | 'thinking' | 'tool' | 'error' | 'compaction' | 'branch_summary'; text?: string; toolCallId?: string }
@@ -1402,6 +1403,7 @@ export const useChatStore = defineStore('chat', () => {
       const ws = new WebSocket(`${proto}//${location.host}/api/chat?conversation_id=${convId}`)
       let msg: Message | null = null
       let streamFailed = false
+      let hasAnswerText = false
       let terminalReceived = false
       let settled = false
 
@@ -1436,6 +1438,7 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       ws.onmessage = async (ev) => {
+        if (settled || terminalReceived) return
         try {
           const d = JSON.parse(ev.data)
           // The server keeps producing after a conversation switch, but this
@@ -1503,6 +1506,7 @@ export const useChatStore = defineStore('chat', () => {
 
           if (d.type === 'done') {
             terminalReceived = true
+            if (msg && hasAnswerText && !streamFailed) notifyInBackground('answer', msg.id)
             if (msg) flushTextQueue(msg, convId)
             const bid = msg?.branchId || currentBranchId.value
             flushBranchTextQueues(bid, convId)
@@ -1556,7 +1560,10 @@ export const useChatStore = defineStore('chat', () => {
             return
           }
 
-          if (msg) applyEvent(d, msg, convId)
+          if (msg) {
+            if (d.type === 'text' && d.content) hasAnswerText = true
+            applyEvent(d, msg, convId)
+          }
 
           // Ignore Pi entry mapping events here. The branch reload on `done`
           // replaces all pending in-flight messages with canonical Pi JSONL
@@ -1747,17 +1754,22 @@ export const useChatStore = defineStore('chat', () => {
           }
         }
         break;
-      case 'agent_interaction_request':
+      case 'agent_interaction_request': {
         // Notifications are transient toasts. Replaying a buffered run must not
         // re-show every notice (e.g. one per compaction) already emitted.
         if (options.replay && d.kind === 'notification') break
-        interactions.value[d.requestId] = d;
+        const isNew = !interactions.value[d.requestId]
+        interactions.value[d.requestId] = d
         if (d.kind === 'notification') {
           window.setTimeout(() => dismissInteraction(d.requestId), 6000)
         } else if ((!currentConvId.value || d.conversationId === currentConvId.value)
           && (!currentBranchId.value || d.branchId === currentBranchId.value)
-          && !hiddenInteractionIds.value.has(d.requestId)) activeInteractionId.value = d.requestId;
-        break;
+          && !hiddenInteractionIds.value.has(d.requestId)) {
+          activeInteractionId.value = d.requestId
+          if (!options.replay && isNew) notifyInBackground('question', d.requestId)
+        }
+        break
+      }
       case 'agent_interaction_resolved':
         dismissInteraction(d.requestId);
         if (d.reason === 'timeout') chatError.value = 'Agent 交互请求已超时，已按取消处理。';
@@ -1957,6 +1969,7 @@ export const useChatStore = defineStore('chat', () => {
     // after that cursor. Only genuinely new deltas use the typing animation.
     let replaySequence = 0
     let streamFailed = false
+    let hasAnswerText = false
     if (convId === currentConvId.value) streamingContent.value = ''
     for (const event of replayEvents) {
       replaySequence = Math.max(replaySequence, Number(event?.eventSequence || 0))
@@ -1969,6 +1982,7 @@ export const useChatStore = defineStore('chat', () => {
         msgRef = applyPiAssistantEntry(event, bid, msgRef)
       } else {
         if (event?.type === 'error') streamFailed = true
+        if (event?.type === 'text' && event.content) hasAnswerText = true
         applyEvent(event, msgRef, convId, { immediateText: true, replay: true })
       }
     }
@@ -1988,6 +2002,7 @@ export const useChatStore = defineStore('chat', () => {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const ws = new WebSocket(`${proto}//${location.host}/api/chat?conversation_id=${convId}`)
     let streamCompleted = false
+    let attachedToActiveStream = false
     attachAbort.signal.addEventListener('abort', () => ws.close())
     ws.onopen = () => {
       if (attachAbort.signal.aborted || currentConvId.value !== convId || !ownsStreamConnection(convId, attachToken)) {
@@ -2001,18 +2016,28 @@ export const useChatStore = defineStore('chat', () => {
       }))
     }
     ws.onmessage = (ev) => {
+      if (streamCompleted) return
       try {
         const d = JSON.parse(ev.data)
         if (currentConvId.value !== convId || !ownsStreamConnection(convId, attachToken)) {
           ws.close()
           return
         }
-        if (d.type !== 'stream_start' && d.type !== 'runtime_branch_changed' && d.type !== 'branch_messages' && !isCurrentRuntimeEvent(d)) return
-        if (d.type !== 'stream_start' && !acceptStreamEvent(sm.id, d)) return
+        if (d.type === 'stream_start') {
+          // If the stream vanished between the probe and attach, the server
+          // omits branchId and sends a synthetic done with no outcome.
+          attachedToActiveStream = typeof d.branchId === 'string'
+          return
+        }
+        if (d.type !== 'runtime_branch_changed' && d.type !== 'branch_messages' && !isCurrentRuntimeEvent(d)) return
+        if (!acceptStreamEvent(sm.id, d)) return
         if (d.type === 'done') {
+          streamCompleted = true
+          if (attachedToActiveStream && recoveredUser && hasAnswerText && !streamFailed) {
+            notifyInBackground('answer', sm.id)
+          }
           flushTextQueue(msgRef, convId)
           flushBranchTextQueues(bid, convId)
-          streamCompleted = true
           detachedStreams.delete(convId)
           streamEventSequences.delete(sm.id)
           ws.close(); return
@@ -2027,7 +2052,8 @@ export const useChatStore = defineStore('chat', () => {
           return
         }
         if (d.type === 'error') streamFailed = true
-        if (d.type !== 'stream_start') applyEvent(d, msgRef, convId)
+        if (d.type === 'text' && d.content) hasAnswerText = true
+        applyEvent(d, msgRef, convId)
       } catch {}
     }
     ws.onerror = () => { /* onclose handles retry/reload */ }

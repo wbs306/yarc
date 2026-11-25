@@ -4,6 +4,9 @@ import { useThemeStore, type ThemeMode } from '@/stores/theme'
 import { usePrefsStore } from '@/stores/prefs'
 import { useApi } from '@/composables/useApi'
 import { confirm } from '@/composables/useConfirm'
+import {
+  DESKTOP_NOTIFICATIONS_KEY, desktopNotificationsEnabled, getDesktopNotificationPermission, setDesktopNotificationsEnabled,
+} from '@/lib/desktop-notifications'
 import Select from '@/components/ui/Select.vue'
 import WechatSettings from './WechatSettings.vue'
 import ExtensionsSettings from './ExtensionsSettings.vue'
@@ -15,6 +18,42 @@ const prefs = usePrefsStore()
 const api = useApi()
 
 const { activeTab } = defineProps<{ activeTab: string}>()
+const notificationsEnabled = ref(desktopNotificationsEnabled())
+const notificationPermission = ref(getDesktopNotificationPermission())
+const notificationBusy = ref(false)
+const notificationMessage = ref('')
+
+const refreshNotificationSettings = () => {
+  notificationPermission.value = getDesktopNotificationPermission()
+  notificationsEnabled.value = desktopNotificationsEnabled()
+}
+
+const onNotificationStorageChange = (event: StorageEvent) => {
+  if (event.key === DESKTOP_NOTIFICATIONS_KEY || event.key === null) refreshNotificationSettings()
+}
+
+const toggleDesktopNotifications = async () => {
+  refreshNotificationSettings()
+  notificationMessage.value = ''
+  notificationBusy.value = true
+  try {
+    if (notificationsEnabled.value) {
+      setDesktopNotificationsEnabled(false)
+      return
+    }
+    if (notificationPermission.value === 'default') {
+      notificationPermission.value = await window.Notification.requestPermission()
+      if (notificationPermission.value === 'default') notificationMessage.value = '未授予通知权限。'
+    }
+    if (notificationPermission.value === 'granted') setDesktopNotificationsEnabled(true)
+  } catch {
+    notificationMessage.value = '无法更改通知设置，请检查浏览器权限。'
+  } finally {
+    refreshNotificationSettings()
+    notificationBusy.value = false
+  }
+}
+
 const models = ref<any[]>([])
 const modelsSource = ref('')
 const modelsError = ref('')
@@ -1596,6 +1635,8 @@ const onPiConfigChanged = () => {
 
 onMounted(async () => {
   window.addEventListener('yarc-pi-config-changed', onPiConfigChanged)
+  window.addEventListener('focus', refreshNotificationSettings)
+  window.addEventListener('storage', onNotificationStorageChange)
   await theme.loadRemote()
   customColorHex.value = theme.primaryColor
   await loadPromptDefaults()
@@ -1621,6 +1662,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('yarc-pi-config-changed', onPiConfigChanged)
+  window.removeEventListener('focus', refreshNotificationSettings)
+  window.removeEventListener('storage', onNotificationStorageChange)
 })
 </script>
 
@@ -1631,6 +1674,32 @@ onBeforeUnmount(() => {
          通用
          ================================================================ -->
     <section v-if="activeTab === 'general'">
+      <div class="settings-card">
+        <div class="card-header">
+          <h3>桌面通知</h3>
+          <p>仅在 YARC 页面仍打开、但不在前台时发送系统通知。</p>
+        </div>
+        <div class="card-body">
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">回答完成和待答问题</div>
+              <div class="row-desc">仅通知当前对话，不显示对话内容。</div>
+              <div v-if="notificationPermission === 'unsupported'" class="row-desc">需要支持桌面通知的浏览器，并通过 HTTPS 或 localhost 访问。</div>
+              <div v-else-if="notificationPermission === 'denied'" class="row-desc">通知权限已被拒绝，请在浏览器的网站设置中允许通知。</div>
+              <div v-if="notificationMessage" class="row-desc" role="status">{{ notificationMessage }}</div>
+            </div>
+            <div class="row-control">
+              <button
+                type="button"
+                class="btn-primary-sm"
+                :disabled="notificationBusy || (!notificationsEnabled && (notificationPermission === 'unsupported' || notificationPermission === 'denied'))"
+                @click="toggleDesktopNotifications"
+              >{{ notificationsEnabled ? '关闭通知' : '开启通知' }}</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div class="settings-card">
         <div class="card-header">
           <h3>编辑器</h3>

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import { createPinia } from 'pinia'
 import { useChatStore } from './chat'
+import { DESKTOP_NOTIFICATIONS_KEY } from '../lib/desktop-notifications'
 
 class MockWebSocket {
   static instances: MockWebSocket[] = []
@@ -24,6 +25,10 @@ class MockWebSocket {
 
   open() {
     this.onopen?.()
+  }
+
+  receive(data: object) {
+    this.onmessage?.({ data: JSON.stringify(data) })
   }
 }
 
@@ -53,6 +58,141 @@ const setupBrowser = () => {
   Object.defineProperty(globalThis, 'navigator', { configurable: true, value: { onLine: true } })
   Object.defineProperty(globalThis, 'WebSocket', { configurable: true, value: MockWebSocket })
 }
+
+const setupDesktopNotifications = () => {
+  setupBrowser()
+  MockWebSocket.instances = []
+  const state = { enabled: true, secure: true, focused: false, visibility: 'visible', permission: 'granted' }
+  const shown: Array<{ title: string; body?: string; tag?: string }> = []
+  class MockNotification {
+    static get permission() { return state.permission }
+
+    constructor(title: string, options: NotificationOptions) {
+      shown.push({ title, body: options.body, tag: options.tag })
+    }
+  }
+  Object.defineProperties(window, {
+    isSecureContext: { get: () => state.secure },
+    Notification: { value: MockNotification },
+  })
+  Object.defineProperty(globalThis, 'document', {
+    configurable: true,
+    value: { get visibilityState() { return state.visibility }, hasFocus: () => state.focused },
+  })
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: (key: string) => key === DESKTOP_NOTIFICATIONS_KEY && state.enabled ? 'true' : null, setItem: () => {} },
+  })
+  return { state, shown }
+}
+
+const mockNotificationConversation = (t: TestContext, probe: () => object) => {
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = String(input)
+    if (url.endsWith('/model-settings')) return json({ model: 'provider/a', modelSettings: { model: 'provider/a', reasoningEffort: 'off' } })
+    if (url.endsWith('/branches')) return json({ branches: [{ id: 'main', branchName: 'main' }] })
+    if (url.includes('/switch-branch/')) return json({ messages: [] })
+    if (url.includes('/context-usage?')) return json({ contextUsage: null })
+    if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
+    if (url.endsWith('/streaming-message')) return json(probe())
+    if (url.endsWith('/stop')) return json({ ok: true })
+    throw new Error(`Unexpected API call: ${url}`)
+  })
+}
+
+const questionRequest = (requestId: string, streamMessageId: string) => ({
+  type: 'agent_interaction_request', requestId, streamMessageId, kind: 'questionnaire',
+  conversationId: 'notification-conv', branchId: 'main', payload: {}, message: 'Private question',
+  createdAt: '2026-01-01T00:00:00.000Z',
+})
+
+test('desktop notifications require opt-in, permission and a background page', async t => {
+  const { state, shown } = setupDesktopNotifications()
+  mockNotificationConversation(t, () => ({ message: null }))
+  const store = useChatStore(createPinia())
+  await store.selectConversation('notification-conv')
+
+  const run = async (id: string, options: { question?: boolean; error?: string; stop?: boolean } = {}) => {
+    const pending = store.sendMessage('Private prompt')
+    await new Promise<void>(resolve => setImmediate(resolve))
+    const socket = MockWebSocket.instances.at(-1)!
+    assert.ok(socket)
+    socket.open()
+    assert.equal(JSON.parse(socket.sent[0]).type, 'chat')
+    socket.receive({ type: 'stream_start', messageId: id, branchId: 'main' })
+    socket.receive({ type: 'text', content: 'Private answer' })
+    if (options.question) {
+      const request = questionRequest('question-1', id)
+      socket.receive(request)
+      socket.receive(request)
+      assert.equal(store.activeInteraction?.requestId, 'question-1')
+      socket.receive({ type: 'agent_interaction_resolved', requestId: request.requestId })
+    }
+    if (options.stop) await store.stopStreaming()
+    if (options.error) socket.receive({ type: 'error', message: options.error })
+    socket.receive({ type: 'done' })
+    socket.receive({ type: 'done' })
+    await pending
+  }
+
+  state.enabled = false
+  await run('opted-out')
+  state.enabled = true
+  state.permission = 'denied'
+  await run('denied')
+  state.permission = 'granted'
+  state.secure = false
+  await run('insecure')
+  state.secure = true
+  state.focused = true
+  await run('foreground')
+  state.focused = false
+  await run('failed', { error: 'Model error' })
+  await run('stopped', { stop: true, error: 'Request aborted' })
+  assert.deepEqual(shown, [])
+
+  // A visible browser window can still be unfocused when another app is active.
+  await run('unfocused')
+  state.visibility = 'hidden'
+  state.focused = true
+  await run('hidden', { question: true })
+  assert.deepEqual(shown, [
+    { title: 'YARC', body: 'AI 已回答完毕。', tag: 'yarc-answer-unfocused' },
+    { title: 'YARC', body: 'AI 有问题等待你回答。', tag: 'yarc-question-question-1' },
+    { title: 'YARC', body: 'AI 已回答完毕。', tag: 'yarc-answer-hidden' },
+  ])
+})
+
+test('desktop notifications skip replayed requests and synthetic completion after a reconnect', async t => {
+  const { shown } = setupDesktopNotifications()
+  mockNotificationConversation(t, () => ({
+    message: { id: 'reconnected', conversationId: 'notification-conv', branchId: 'main' },
+    userMessage: { id: 'pending-user', role: 'user', content: 'Private prompt' },
+    events: [
+      { ...questionRequest('old-request', 'reconnected'), eventSequence: 1 },
+      { type: 'text', content: 'Buffered answer', eventSequence: 2 },
+    ],
+  }))
+
+  const attach = async () => {
+    const store = useChatStore(createPinia())
+    await store.selectConversation('notification-conv')
+    assert.equal(store.activeInteraction?.requestId, 'old-request')
+    const socket = MockWebSocket.instances.at(-1)!
+    socket.open()
+    return socket
+  }
+  const staleSocket = await attach()
+  staleSocket.receive({ type: 'stream_start', messageId: 'reconnected' })
+  staleSocket.receive({ type: 'done', eventSequence: 3 })
+  assert.deepEqual(shown, [])
+
+  const liveSocket = await attach()
+  liveSocket.receive({ type: 'stream_start', messageId: 'reconnected', branchId: 'main' })
+  liveSocket.receive({ ...questionRequest('live-request', 'reconnected'), eventSequence: 3 })
+  liveSocket.receive({ type: 'done', eventSequence: 4 })
+  assert.deepEqual(shown.map(item => item.tag), ['yarc-question-live-request', 'yarc-answer-reconnected'])
+})
 
 test('reconnect hydrates buffered text immediately and subscribes after the replay cursor', async t => {
   setupBrowser()
