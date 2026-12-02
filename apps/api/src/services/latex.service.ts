@@ -1,12 +1,14 @@
 import { access, copyFile, lstat, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
-import { spawn, type ChildProcess } from 'node:child_process'
-import { basename, isAbsolute, join, resolve, sep } from 'node:path'
-import { randomUUID } from 'node:crypto'
+import { execFile, spawn, type ChildProcess } from 'node:child_process'
+import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { createHash, randomUUID } from 'node:crypto'
+import { promisify } from 'node:util'
 import { config } from '../lib/config.js'
 import { AppError } from '../lib/errors.js'
 import { fileService } from './file.service.js'
 import { liveFileService } from './live-file.service.js'
 import { cleanupLatexBuilds, markSettledLatexBuild } from './latex-build-retention.js'
+import { seedLatexOutput } from './latex-build-seed.js'
 import type {
   LatexBuild,
   LatexBuildLog,
@@ -23,6 +25,7 @@ const ENGINE_FLAGS: Record<LatexEngine, string> = {
   xelatex: '-xelatex',
   lualatex: '-lualatex',
 }
+const execFileAsync = promisify(execFile)
 const MAX_SYNC_TEX_OUTPUT_BYTES = 512 * 1024
 const EXCLUDED_SOURCE_NAMES = new Set([
   '.git',
@@ -55,7 +58,10 @@ interface LatexBuildJob extends LatexBuild {
   onPruned?: (id: string) => void
   lastAccessedAt?: number
   jobDir: string
+  sourceRoot: string
   sourceDir: string
+  sourceLayout: string
+  incrementalKey?: string
   outputDir: string
   entryName: string
   pdfPath: string
@@ -70,8 +76,9 @@ interface LatexBuildJob extends LatexBuild {
 }
 
 interface SourceSnapshot {
-  files: number
   bytes: number
+  files: number
+  layout: string
 }
 
 const positiveInt = (value: number, fallback: number, minimum: number) => {
@@ -261,6 +268,7 @@ export const parseSyncTexBackwardOutput = (
 
 export class LatexService {
   private readonly jobs = new Map<string, LatexBuildJob>()
+  private readonly lastSuccessfulBuild = new Map<string, string>()
   private readonly pendingJobIds: string[] = []
   private runningJobs = 0
   private readonly pruning = new Set<string>()
@@ -292,6 +300,9 @@ export class LatexService {
           if (!removed) return
           const job = this.jobs.get(id)
           this.jobs.delete(id)
+          if (job?.incrementalKey && this.lastSuccessfulBuild.get(job.incrementalKey) === id) {
+            this.lastSuccessfulBuild.delete(job.incrementalKey)
+          }
           job?.onPruned?.(id)
         },
         onError: warn,
@@ -338,7 +349,7 @@ export class LatexService {
   private async copySourceDirectory(sourceDir: string, targetDir: string, excludedPaths: string[] = [], project = false): Promise<SourceSnapshot> {
     const maxBytes = this.maxSourceBytes()
     const maxFiles = this.maxSourceFiles()
-    let files = 0
+    const paths: string[] = []
     let bytes = 0
 
     const visit = async (from: string, to: string): Promise<void> => {
@@ -363,16 +374,18 @@ export class LatexService {
         if (info.nlink > 1) {
           throw new AppError('LATEX_UNSAFE_SOURCE', `Hard links are not allowed in LaTeX sources: ${entry.name}`, 400)
         }
-        files += 1
+        paths.push(relative(sourceDir, sourcePath))
         bytes += info.size
-        if (files > maxFiles) throw new AppError('LATEX_SOURCE_TOO_LARGE', `LaTeX source contains more than ${maxFiles} files`, 413)
+        if (paths.length > maxFiles) throw new AppError('LATEX_SOURCE_TOO_LARGE', `LaTeX source contains more than ${maxFiles} files`, 413)
         if (bytes > maxBytes) throw new AppError('LATEX_SOURCE_TOO_LARGE', `LaTeX source exceeds ${maxBytes} bytes`, 413)
         await copyFile(sourcePath, targetPath)
       }
     }
 
     await visit(sourceDir, targetDir)
-    return { files, bytes }
+    // A changed set of files (e.g. a deleted chapter) starts with clean auxiliaries.
+    const layout = createHash('sha256').update(JSON.stringify(paths.sort())).digest('hex')
+    return { bytes, files: paths.length, layout }
   }
 
   private dockerArgs(
@@ -381,6 +394,7 @@ export class LatexService {
     commandArgs: string[],
     outputMode: 'ro' | 'rw',
     name = job.containerName,
+    image = config.latexDockerImage,
   ) {
     const hostUser = typeof process.getuid === 'function' && typeof process.getgid === 'function'
       ? ['--user', `${process.getuid()}:${process.getgid()}`]
@@ -417,7 +431,7 @@ export class LatexService {
       `${job.outputDir}:/output:${outputMode}`,
       '--workdir',
       '/workspace',
-      config.latexDockerImage,
+      image,
       command,
       ...commandArgs,
     ]
@@ -494,7 +508,9 @@ export class LatexService {
       synctexAvailable: false,
       diagnostics: [],
       jobDir,
+      sourceRoot,
       sourceDir,
+      sourceLayout: '',
       outputDir,
       entryName,
       pdfPath: join(outputDir, `${stem}.pdf`),
@@ -507,7 +523,6 @@ export class LatexService {
     }
 
     try {
-      await mkdir(outputDir, { recursive: true })
       // The default artifact directory lives under DATA_DIR. If the selected
       // entry is directly under DATA_DIR, exclude the newly-created job from
       // its own recursive source snapshot.
@@ -516,6 +531,7 @@ export class LatexService {
       const snapshot = await this.copySourceDirectory(sourceRoot, sourceDir, excludedPaths, !!options.projectId)
       job.sourceFiles = snapshot.files
       job.sourceBytes = snapshot.bytes
+      job.sourceLayout = snapshot.layout
       if (!(await fileExists(join(sourceDir, entryName)))) {
         throw new AppError('LATEX_ENTRY_MISSING', 'LaTeX entry file is missing from the source snapshot', 500)
       }
@@ -553,9 +569,36 @@ export class LatexService {
     }
   }
 
-  private async runBuild(job: LatexBuildJob) {
-    job.status = 'running'
-    job.startedAt = new Date().toISOString()
+  private async resolveImageId() {
+    try {
+      const { stdout } = await execFileAsync(config.latexDockerCommand, [
+        'image', 'inspect', '--format', '{{.Id}}', '--', config.latexDockerImage,
+      ], { timeout: 2000, killSignal: 'SIGKILL', maxBuffer: 4096 })
+      const id = stdout.trim()
+      return /^sha256:[a-f0-9]{64}$/.test(id) ? id : undefined
+    } catch {
+      // If the local image cannot be identified, use the normal cold path.
+      return undefined
+    }
+  }
+
+  private async prepareIncrementalOutput(job: LatexBuildJob, imageId: string) {
+    const key = JSON.stringify([job.projectId ?? null, job.sourceRoot, job.entryName, job.engine, imageId])
+    job.incrementalKey = key
+    const id = this.lastSuccessfulBuild.get(key)
+    const previous = id ? this.jobs.get(id) : undefined
+    if (!previous?.completedAt || this.pruning.has(previous.id) || previous.sourceLayout !== job.sourceLayout) return false
+
+    // latexmk's quick change check uses second-granularity mtimes. Do not
+    // seed from a build whose timestamps can collide with the new snapshot.
+    const newerThanSeed = (Math.floor(Date.parse(previous.completedAt) / 1000) + 1) * 1000
+    if (Date.parse(job.createdAt) < newerThanSeed) return false
+
+    previous.lastAccessedAt = Date.now()
+    return seedLatexOutput(previous.outputDir, job.outputDir, basename(job.entryName).replace(/\.tex$/i, ''), newerThanSeed)
+  }
+
+  private async runLatexmk(job: LatexBuildJob, image: string | undefined, timeoutMs: number) {
     const args = this.dockerArgs(job, 'latexmk', [
       '-norc',
       ENGINE_FLAGS[job.engine],
@@ -565,31 +608,62 @@ export class LatexService {
       '-file-line-error',
       '-outdir=/output',
       `/workspace/${job.entryName}`,
-    ], 'rw')
+    ], 'rw', job.containerName, image)
 
-    let timedOut = false
     const child = spawn(config.latexDockerCommand, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
     })
     job.child = child
 
     const timeout = setTimeout(() => {
-      timedOut = true
-      job.cancelReason = 'timeout'
+      job.cancelReason ??= 'timeout'
       void this.stopJob(job)
-    }, positiveInt(config.latexBuildTimeoutMs, 120000, 1000))
+    }, timeoutMs)
 
-    const exitCode = await new Promise<number>((resolvePromise) => {
-      child.stdout.on('data', (chunk: Buffer) => this.appendLog(job, chunk))
-      child.stderr.on('data', (chunk: Buffer) => this.appendLog(job, chunk))
-      child.once('error', (error: NodeJS.ErrnoException) => {
-        this.appendLog(job, `${error.message}\n`)
-        resolvePromise(-1)
+    try {
+      return await new Promise<number>((resolvePromise) => {
+        child.stdout.on('data', (chunk: Buffer) => this.appendLog(job, chunk))
+        child.stderr.on('data', (chunk: Buffer) => this.appendLog(job, chunk))
+        child.once('error', (error: NodeJS.ErrnoException) => {
+          this.appendLog(job, `${error.message}\n`)
+          resolvePromise(-1)
+        })
+        child.once('close', (code) => resolvePromise(code ?? -1))
       })
-      child.once('close', (code) => resolvePromise(code ?? -1))
-    })
-    clearTimeout(timeout)
-    job.child = undefined
+    } finally {
+      clearTimeout(timeout)
+      job.child = undefined
+    }
+  }
+
+  private async runBuild(job: LatexBuildJob) {
+    job.status = 'running'
+    job.startedAt = new Date().toISOString()
+    const imageId = config.latexIncrementalEnabled ? await this.resolveImageId() : undefined
+    const seeded = !job.cancelReason && imageId ? await this.prepareIncrementalOutput(job, imageId) : false
+    if (seeded) this.appendLog(job, '[YARC] Reusing LaTeX auxiliary files from the previous successful build.\n')
+    else await mkdir(job.outputDir, { recursive: true })
+
+    let exitCode = -1
+    if (!job.cancelReason) {
+      const budget = positiveInt(config.latexBuildTimeoutMs, 120000, 1000)
+      const deadline = performance.now() + budget
+      exitCode = await this.runLatexmk(job, imageId, budget)
+      if (seeded && !job.cancelReason && (exitCode > 0 || (exitCode === 0 && !(await fileExists(job.pdfPath))))) {
+        // Old auxiliaries can stop a valid edit from compiling (e.g. a macro
+        // formerly written into .aux no longer exists). Try once from scratch.
+        await rm(job.outputDir, { recursive: true, force: true })
+        await mkdir(job.outputDir, { recursive: true })
+        const remaining = deadline - performance.now()
+        if (!job.cancelReason && remaining > 0) {
+          job.containerName += '-retry'
+          job.logText = '[YARC] Incremental LaTeX build failed; retrying with clean output.\n'
+          exitCode = await this.runLatexmk(job, imageId, remaining)
+        } else if (!job.cancelReason) {
+          job.cancelReason = 'timeout'
+        }
+      }
+    }
     job.exitCode = exitCode
     job.completedAt = new Date().toISOString()
     job.durationMs = job.startedAt ? Math.max(0, Date.parse(job.completedAt) - Date.parse(job.startedAt)) : undefined
@@ -601,11 +675,12 @@ export class LatexService {
     if (job.cancelReason === 'user') {
       job.status = 'cancelled'
       job.error = '编译已取消'
-    } else if (timedOut || job.cancelReason === 'timeout') {
+    } else if (job.cancelReason === 'timeout') {
       job.status = 'failed'
       job.error = 'LaTeX 编译超时'
     } else if (exitCode === 0 && job.pdfAvailable) {
       job.status = 'completed'
+      if (job.incrementalKey) this.lastSuccessfulBuild.set(job.incrementalKey, job.id)
     } else {
       job.status = 'failed'
       job.error = job.logText.trim().split(/\r?\n/).filter(Boolean).slice(-1)[0] || 'LaTeX 编译失败'
@@ -661,7 +736,7 @@ export class LatexService {
     }
     if (job.status === 'running') {
       job.cancelReason = 'user'
-      await this.stopJob(job)
+      if (job.child) await this.stopJob(job)
     }
     return this.buildView(job)
   }

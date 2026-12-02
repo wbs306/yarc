@@ -51,6 +51,7 @@ export const config = {
   latexEnabled: process.env.LATEX_ENABLED !== 'false',
   latexCleanupEnabled: process.env.LATEX_CLEANUP_ENABLED !== 'false',
   latexDockerCommand: process.env.LATEX_DOCKER_COMMAND || 'docker',
+  latexIncrementalEnabled: process.env.LATEX_INCREMENTAL_ENABLED !== 'false',
   latexDockerImage: process.env.LATEX_DOCKER_IMAGE || 'texlive/texlive:latest',
   latexBuildTimeoutMs: parseInt(process.env.LATEX_BUILD_TIMEOUT_MS || '120000'),
   latexMaxConcurrent: parseInt(process.env.LATEX_MAX_CONCURRENT || '2'),
