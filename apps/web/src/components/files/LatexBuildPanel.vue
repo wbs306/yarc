@@ -176,7 +176,7 @@ const pollBuild = async (id: string, sequence: number, syncAfterBuild = true) =>
     if (sequence !== requestSequence) return
     error.value = syncAfterBuild
       ? ((err as Error).message || '读取编译状态失败')
-      : `无法恢复上次编译结果，构建记录或产物可能已失效（如服务重启或文件被清理）。未自动重新编译，请点击“重新编译”重试。${(err as Error).message || ''}`
+      : `无法恢复上次编译结果，构建记录或产物可能缺失、过期或不完整。未自动重新编译，请点击“重新编译”重试。${(err as Error).message || ''}`
     buildInfoOpen.value = true
   }
 }

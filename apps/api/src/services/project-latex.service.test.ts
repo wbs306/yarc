@@ -55,8 +55,6 @@ for (const mode of ['target', 'file'] as const) {
       assert.equal(await readFile(join(options.sourceRoot, options.entryName), 'utf8'), 'after flush')
       return build
     })
-    t.mock.method(latexService, 'getBuild', () => build)
-
     const service = new ProjectLatexService()
     const result = mode === 'target' ? await service.startBuild(projectId, target.id) : await service.startFileBuild(projectId, entry, 'pdflatex')
     assert.deepEqual(flush.mock.calls.map(call => call.arguments), [[projectId, mode === 'target' ? 'paper' : undefined]])
@@ -64,16 +62,17 @@ for (const mode of ['target', 'file'] as const) {
     assert.equal(checkpoint.mock.callCount(), 0)
     assert.equal(gitStatus.mock.callCount(), 0)
     assert.equal(enqueue.mock.callCount(), 1)
-    const { projectId: owner, path, sourceRoot, entryName, engine } = enqueue.mock.calls[0].arguments[0]
-    assert.deepEqual({ owner, path, sourceRoot, entryName, engine }, {
+    const { projectId: owner, path, sourceRoot, entryName, engine, project } = enqueue.mock.calls[0].arguments[0]
+    assert.deepEqual({ owner, path, sourceRoot, entryName, engine, project }, {
       owner: projectId, path: entry, sourceRoot: mode === 'target' ? join(projectRoot, 'paper') : projectRoot,
       entryName: build.entry, engine: build.engine,
+      project: { targetId: result.targetId, targetName: result.targetName, sourceRoot: result.sourceRoot },
     })
     assert.equal(result.projectId, projectId)
     assert.equal(result.targetId, mode === 'target' ? target.id : `file:${entry}`)
     assert.equal(result.sourceRoot, mode === 'target' ? 'paper' : '.')
     assert.equal(Object.hasOwn(result, 'checkpointId'), false)
-    assert.throws(() => service.getBuild('project-b', build.id), { code: 'NOT_FOUND' })
+    await assert.rejects(service.getBuild('project-b', build.id), { code: 'NOT_FOUND' })
   })
 }
 

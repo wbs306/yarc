@@ -2,7 +2,7 @@ import { readdir, stat, readFile, mkdir, rename, rm } from 'node:fs/promises'
 import { dirname, extname, isAbsolute, relative, resolve, sep, basename } from 'node:path'
 import { atomicWriteFile, atomicWriteTextFile } from '../lib/atomic-file.js'
 import { config } from '../lib/config.js'
-import { assertGlobalFilesPathSafe, isProjectStoragePath } from '../lib/global-files-path.js'
+import { assertGlobalFilesPathSafe, isLatexBuildStoragePath, isProjectStoragePath } from '../lib/global-files-path.js'
 import { isDefaultIgnoredDataPath, isPiRuntimeResourcePath } from '../lib/data-sync-policy.js'
 import { AppError } from '../lib/errors.js'
 import { sseHub } from '../lib/sse.js'
@@ -72,7 +72,8 @@ export class FileService {
   private isHiddenPath(filePath: string): boolean {
     const relPath = this.normalizeRelativePath(filePath)
     if (!relPath) return false
-    if (this.isSensitivePath(relPath) || isProjectStoragePath(relPath)) return true
+    if (this.isSensitivePath(relPath) || isProjectStoragePath(relPath)
+      || isLatexBuildStoragePath(resolve(this.rootDir, relPath))) return true
     if (relPath === '.pi/agent/runtime-streams' || relPath.startsWith('.pi/agent/runtime-streams/')) return true
 
     const segments = relPath.split('/').filter(Boolean)
@@ -160,6 +161,7 @@ export class FileService {
   private isProtectedPath(filePath: string): boolean {
     const relPath = this.normalizeRelativePath(filePath)
     return !relPath || relPath === '.pi' || this.isPapersPath(relPath)
+      || resolve(config.latexOutputDir).startsWith(`${resolve(this.rootDir, relPath)}${sep}`)
   }
 
   private isPiConfigPath(filePath: string): boolean {

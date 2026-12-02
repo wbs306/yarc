@@ -1,23 +1,44 @@
 import type { Context, Hono } from 'hono'
-import { createReadStream } from 'node:fs'
-import { stat } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import type { LatexService } from '../services/latex.service.js'
 import { AppError } from '../lib/errors.js'
 
 type BuildAccess = Pick<LatexService, 'getBuild' | 'getBuildLog' | 'cancelBuild' | 'getArtifact' | 'querySyncTex'>
 const safeHeaderFileName = (name: string) => name.replace(/[\r\n\"]/g, '_')
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK
+
+const streamArtifact = async (
+  artifact: Awaited<ReturnType<LatexService['getArtifact']>>,
+  range?: { start: number; end: number },
+) => {
+  const handle = await open(artifact.path, readFlags).catch(() => null)
+  if (handle) {
+    try {
+      const info = await handle.stat()
+      if (info.isFile() && info.nlink === 1 && info.size === artifact.size
+        && info.mtimeMs === artifact.mtimeMs && info.ctimeMs === artifact.ctimeMs) {
+        return Readable.toWeb(handle.createReadStream(range))
+      }
+    } catch { /* Treat an artifact that changed before opening as unavailable. */ }
+    await handle.close()
+  }
+  throw new AppError('NOT_FOUND', 'LaTeX artifact not found', 404)
+}
 
 // Share HTTP contracts (including Range/HEAD) across Global Files and Projects.
 export const registerLatexBuildRoutes = (app: Hono, base: string, service: (c: Context) => BuildAccess) => {
   // GET /api/latex/builds/:id
   app.get(`${base}/:buildId`, async (c) => {
-    return c.json({ build: service(c).getBuild(c.req.param('buildId')) })
+    c.header('Cache-Control', 'private, no-store')
+    return c.json({ build: await service(c).getBuild(c.req.param('buildId')) })
   })
 
   // GET /api/latex/builds/:id/log
   app.get(`${base}/:buildId/log`, async (c) => {
-    return c.json(service(c).getBuildLog(c.req.param('buildId')))
+    c.header('Cache-Control', 'private, no-store')
+    return c.json(await service(c).getBuildLog(c.req.param('buildId')))
   })
 
   // POST /api/latex/builds/:id/cancel
@@ -28,12 +49,11 @@ export const registerLatexBuildRoutes = (app: Hono, base: string, service: (c: C
   // GET /api/latex/builds/:id/artifact/synctex
   app.get(`${base}/:buildId/artifact/synctex`, async (c) => {
     const artifact = await service(c).getArtifact(c.req.param('buildId'), 'synctex')
-    const fileStat = await stat(artifact.path)
     c.header('Content-Type', 'application/gzip')
-    c.header('Content-Length', String(fileStat.size))
+    c.header('Content-Length', String(artifact.size))
     c.header('Content-Disposition', `attachment; filename="${safeHeaderFileName(artifact.name)}"`)
     c.header('Cache-Control', 'private, no-store')
-    return c.body(Readable.toWeb(createReadStream(artifact.path)) as any)
+    return c.body(await streamArtifact(artifact) as any)
   })
 
   // GET/HEAD /api/latex/builds/:id/pdf
@@ -41,8 +61,7 @@ export const registerLatexBuildRoutes = (app: Hono, base: string, service: (c: C
   // existing PDF viewers can consume a compiled artifact without buffering it.
   app.on(['GET', 'HEAD'], `${base}/:buildId/pdf`, async (c) => {
     const artifact = await service(c).getArtifact(c.req.param('buildId'), 'pdf')
-    const fileStat = await stat(artifact.path)
-    const fileSize = fileStat.size
+    const fileSize = artifact.size
     const range = c.req.header('Range')
     const etag = `"latex-${c.req.param('buildId')}-${fileSize}"`
 
@@ -77,12 +96,12 @@ export const registerLatexBuildRoutes = (app: Hono, base: string, service: (c: C
       c.header('Content-Length', String(end - start + 1))
       c.header('Content-Range', `bytes ${start}-${end}/${fileSize}`)
       if (c.req.method === 'HEAD') return c.body(null, 206 as any)
-      return c.body(Readable.toWeb(createReadStream(artifact.path, { start, end })) as any, 206 as any)
+      return c.body(await streamArtifact(artifact, { start, end }) as any, 206 as any)
     }
 
     c.header('Content-Length', String(fileSize))
     if (c.req.method === 'HEAD') return c.body(null)
-    return c.body(Readable.toWeb(createReadStream(artifact.path)) as any)
+    return c.body(await streamArtifact(artifact) as any)
   })
 
   // GET /api/latex/builds/:id/synctex

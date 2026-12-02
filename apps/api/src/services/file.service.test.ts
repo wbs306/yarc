@@ -4,6 +4,8 @@ import { join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import type { FileNode } from '@yarc/shared'
+import { config } from '../lib/config.js'
+import { assertGlobalFilesPathSafe } from '../lib/global-files-path.js'
 import { FileService } from './file.service.js'
 
 let testRoot = ''
@@ -53,6 +55,21 @@ describe('FileService adaptive file tree', () => {
 
     assert.deepEqual(tree.map(node => node.path), ['large/one', 'large/three', 'large/two'])
     assert.ok(tree.every(node => node.type === 'directory' && node.children === undefined))
+  })
+
+  it('does not expose or overwrite the configured LaTeX artifact store', async t => {
+    const previous = config.latexOutputDir
+    t.after(() => { config.latexOutputDir = previous })
+    const output = join(testRoot, 'compile-cache/latex')
+    config.latexOutputDir = output
+    await mkdir(output, { recursive: true })
+    await writeFile(join(output, 'record.json'), '{}')
+    const service = new FileService({ rootDir: testRoot })
+
+    assert.ok(!(await service.getFileIndex()).some(path => path.startsWith('compile-cache/latex/')))
+    await assert.rejects(assertGlobalFilesPathSafe(testRoot, join(output, 'record.json')), { code: 'PROTECTED_PATH' })
+    await assert.rejects(service.createFile('compile-cache/latex/result.tex'), { code: 'FORBIDDEN' })
+    await assert.rejects(service.renamePath('compile-cache', 'other'), { code: 'PROTECTED_PATH' })
   })
 
   it('indexes nested files while excluding generated dependency and virtualenv folders', async () => {

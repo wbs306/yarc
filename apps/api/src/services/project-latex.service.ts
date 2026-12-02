@@ -7,13 +7,12 @@ import { normalizeProjectRelativePath, resolveProjectPath, resolveProjectRoot } 
 import { projectLiveFileManager } from './project-live-file.service.js'
 import { latexService } from './latex.service.js'
 import { validateProjectLatexSettings } from '../lib/project-latex-settings.js'
-
-type BuildMetadata = Pick<ProjectLatexBuild, 'projectId' | 'targetId' | 'targetName' | 'entry' | 'sourceRoot'>
+import type { LatexProjectMetadata } from './latex-build-record.js'
 
 // Only Project orchestration lives here. Queue, snapshots, Docker, diagnostics,
 // cancellation and SyncTeX all belong to the shared LatexService singleton.
 export class ProjectLatexService {
-  private builds = new Map<string, BuildMetadata>()
+  constructor(private readonly compiler = latexService) {}
 
   validateTargetSettings(input: { defaultTarget?: unknown; targets?: unknown }) {
     return validateProjectLatexSettings(input)
@@ -33,29 +32,25 @@ export class ProjectLatexService {
     return target
   }
 
-  private async startProjectBuild(input: BuildMetadata & {
+  private async startProjectBuild(input: LatexProjectMetadata & {
+    projectId: string
+    entry: string
     sourceRootFullPath: string
     entryName: string
     engine: ProjectLatexTarget['engine']
     flushPrefix?: string
   }): Promise<ProjectLatexBuild> {
     await projectLiveFileManager.flushProject(input.projectId, input.flushPrefix)
-    const build = await latexService.startWorkspaceBuild({
+    const project = { targetId: input.targetId, targetName: input.targetName, sourceRoot: input.sourceRoot }
+    const build = await this.compiler.startWorkspaceBuild({
       projectId: input.projectId,
+      project,
       path: input.entry,
       sourceRoot: input.sourceRootFullPath,
       entryName: input.entryName,
       engine: input.engine,
-      onPruned: id => { this.builds.delete(id) },
     })
-    this.builds.set(build.id, {
-      projectId: input.projectId,
-      targetId: input.targetId,
-      targetName: input.targetName,
-      entry: input.entry,
-      sourceRoot: input.sourceRoot,
-    })
-    return this.getBuild(input.projectId, build.id)
+    return { ...build, ...project, projectId: input.projectId, entry: input.entry }
   }
 
   async startBuild(projectId: string, targetId: string): Promise<ProjectLatexBuild> {
@@ -107,34 +102,29 @@ export class ProjectLatexService {
     })
   }
 
-  getBuild(projectId: string, buildId: string): ProjectLatexBuild {
-    const metadata = this.builds.get(buildId)
-    if (!metadata || metadata.projectId !== projectId) throw new AppError('NOT_FOUND', 'LaTeX build not found', 404)
-    return { ...latexService.getBuild(buildId, projectId), ...metadata }
+  getBuild(projectId: string, buildId: string) {
+    return this.compiler.getProjectBuild(buildId, projectId)
   }
 
   getLog(projectId: string, buildId: string) {
-    return latexService.getBuildLog(buildId, projectId)
+    return this.compiler.getBuildLog(buildId, projectId)
   }
 
   async cancelBuild(projectId: string, buildId: string) {
-    await latexService.cancelBuild(buildId, projectId)
+    await this.compiler.cancelBuild(buildId, projectId)
     return this.getBuild(projectId, buildId)
   }
 
-  async disposeProject(projectId: string) {
-    await latexService.cancelProjectBuilds(projectId)
-    for (const [buildId, metadata] of this.builds) {
-      if (metadata.projectId === projectId) this.builds.delete(buildId)
-    }
+  disposeProject(projectId: string) {
+    return this.compiler.disposeProjectBuilds(projectId)
   }
 
   getArtifact(projectId: string, buildId: string, kind: 'pdf' | 'synctex') {
-    return latexService.getArtifact(buildId, kind, projectId)
+    return this.compiler.getArtifact(buildId, kind, projectId)
   }
 
   async querySyncTex(projectId: string, buildId: string, query: Parameters<typeof latexService.querySyncTex>[1]) {
-    const build = this.getBuild(projectId, buildId)
+    const build = await this.getBuild(projectId, buildId)
     const prefix = build.sourceRoot === '.' ? '' : build.sourceRoot + '/'
     let file: string | undefined
     if (query.direction === 'forward') {
@@ -142,7 +132,7 @@ export class ProjectLatexService {
       if (prefix && !projectPath.startsWith(prefix)) throw new AppError('LATEX_INVALID_SOURCE', 'SyncTeX source is outside target sourceRoot', 400)
       file = projectPath.slice(prefix.length)
     }
-    const result = await latexService.querySyncTex(buildId, { ...query, file }, projectId)
+    const result = await this.compiler.querySyncTex(buildId, { ...query, file }, projectId)
     // SyncTeX works in snapshot-relative paths; the editor works in Project paths.
     if (result.file) return { ...result, file: prefix + normalizeProjectRelativePath(result.file) }
     return result

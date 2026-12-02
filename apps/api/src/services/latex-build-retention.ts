@@ -1,4 +1,5 @@
-import { lstat, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { lstat, open, readFile, readdir, realpath, rename, rm } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 
 const MARKER = '.yarc-settled-build.json'
@@ -9,6 +10,7 @@ export interface SettledLatexBuild {
   projectId: string | null
   finishedAt: number
   success: boolean
+  snapshot?: unknown
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000
@@ -31,7 +33,7 @@ async function readMarker(root: string, id: string): Promise<SettledLatexBuild |
     if (!(await directDirectory(directory))) return null
     const path = join(directory, MARKER)
     const info = await lstat(path)
-    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 16_384) return null
+    if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > 65_536) return null
     const value = JSON.parse(await readFile(path, 'utf8')) as Partial<SettledLatexBuild> | null
     if (!value || value.id !== id || (value.projectId !== null && typeof value.projectId !== 'string')
       || typeof value.finishedAt !== 'number'
@@ -41,6 +43,12 @@ async function readMarker(root: string, id: string): Promise<SettledLatexBuild |
   } catch { return null }
 }
 
+export async function readSettledLatexBuild(outputRoot: string, id: string) {
+  const root = resolve(outputRoot)
+  try { return await directDirectory(root) ? await readMarker(root, id) : null }
+  catch { return null }
+}
+
 // A marker is only created after settling. Never infer ownership or readiness
 // from a UUID-shaped directory, mtime, or the presence of a PDF alone.
 export async function markSettledLatexBuild(outputRoot: string, build: SettledLatexBuild) {
@@ -48,7 +56,16 @@ export async function markSettledLatexBuild(outputRoot: string, build: SettledLa
   if (!BUILD_ID.test(build.id) || !(await directDirectory(root)) || !(await directDirectory(join(root, build.id)))) {
     throw new Error('Unsafe LaTeX build directory')
   }
-  await writeFile(join(root, build.id, MARKER), JSON.stringify(build), { flag: 'wx', mode: 0o600 })
+  const directory = join(root, build.id)
+  const temporary = join(directory, `${MARKER}.${randomUUID()}.tmp`)
+  try {
+    const handle = await open(temporary, 'wx', 0o600)
+    try {
+      await handle.writeFile(JSON.stringify(build))
+      await handle.sync()
+    } finally { await handle.close() }
+    await rename(temporary, join(directory, MARKER))
+  } finally { await rm(temporary, { force: true }).catch(() => undefined) }
 }
 
 export async function cleanupLatexBuilds(outputRoot: string, hooks: {

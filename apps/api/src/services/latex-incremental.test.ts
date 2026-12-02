@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -79,10 +79,10 @@ test('LaTeX incrementally builds only compatible snapshots and retries stale aux
     const { id } = await service.startWorkspaceBuild(options)
     const deadline = Date.now() + 4000
     while (Date.now() < deadline) {
-      const result = service.getBuild(id, options.projectId)
-      const settled = ['completed', 'failed', 'cancelled'].includes(result.status)
-      if (settled && await access(join(outputRoot, id, '.yarc-settled-build.json')).then(() => true, () => false)) {
-        return { ...result, completedAt: result.completedAt!, log: service.getBuildLog(id, options.projectId).log }
+      const result = await service.getBuild(id, options.projectId)
+      if (result.completedAt) {
+        const log = await service.getBuildLog(id, options.projectId)
+        return { ...result, completedAt: result.completedAt, log: log.log }
       }
       await delay(10)
     }
@@ -119,6 +119,10 @@ test('LaTeX incrementally builds only compatible snapshots and retries stale aux
   const global = await build('global', { projectId: undefined })
   assert.equal(global.status, 'completed', global.log)
   assert.match(global.log, /seed=cold/)
+  const resumed = new LatexService()
+  const { log: globalLog, ...globalBuild } = global
+  assert.deepEqual(await resumed.getBuild(global.id), globalBuild)
+  assert.equal((await resumed.getBuildLog(global.id)).log, globalLog)
   const engineChange = await build('engine change', { engine: 'pdflatex' })
   assert.equal(engineChange.status, 'completed', engineChange.log)
   assert.match(engineChange.log, /seed=cold/)

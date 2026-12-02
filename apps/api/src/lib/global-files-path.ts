@@ -8,8 +8,13 @@ export const isProjectStoragePath = (path: string) => {
   return first === 'projects' || first === '.project-history'
 }
 
+export const isLatexBuildStoragePath = (fullPath: string) => {
+  const output = resolve(config.latexOutputDir)
+  return fullPath === output || fullPath.startsWith(`${output}${sep}`)
+}
+
 // Global Files never follows links, including links on an existing ancestor of
-// a new file. This keeps REST and global LiveFile out of Project storage.
+// a new file. This keeps REST and global LiveFile out of internal storage.
 // Like the Project resolver, this is not a sandbox against concurrent OS writes.
 export async function assertGlobalFilesPathSafe(rootDir: string, fullPath: string) {
   const root = resolve(rootDir)
@@ -19,7 +24,8 @@ export async function assertGlobalFilesPathSafe(rootDir: string, fullPath: strin
   }
   const rel = relative(root, target)
   const protectedRoots = [config.projectsDir, config.projectHistoryDir].map(path => resolve(path))
-  if (isProjectStoragePath(rel) || protectedRoots.some(path => target === path || target.startsWith(`${path}${sep}`))) {
+  if (isProjectStoragePath(rel) || isLatexBuildStoragePath(target)
+    || protectedRoots.some(path => target === path || target.startsWith(`${path}${sep}`))) {
     throw new AppError('PROTECTED_PATH', 'This path is protected', 403)
   }
   let current = root
