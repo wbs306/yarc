@@ -1,7 +1,7 @@
 import { relative, resolve, sep } from 'node:path'
 import { projectChangePath } from '../lib/project-change-path.js'
 import { AppError } from '../lib/errors.js'
-import { normalizeProjectRelativePath, resolveProjectPath, resolveProjectRoot } from '../lib/project-path.js'
+import { findProjectForAbsolutePath, normalizeProjectRelativePath, resolveProjectPath, resolveProjectRoot } from '../lib/project-path.js'
 import { getDataChangeWatcher } from './data-change-watcher.js'
 import { LiveFileService, liveFileService } from './live-file.service.js'
 import { projectHistoryService } from './project-history.service.js'
@@ -101,12 +101,16 @@ export class ProjectLiveFileManager {
     return service
   }
 
-  private serviceForAbsolutePath(absolutePath: string) {
+  // Agent tools may address any research project, not only the conversation's
+  // own one. Load the owning project's guarded service on demand so such
+  // writes keep history baselines, live-editor merging and change events.
+  private async serviceForAbsolutePath(absolutePath: string) {
     const target = resolve(absolutePath)
     for (const instance of this.instances.values()) {
       if (target === instance.root || target.startsWith(`${instance.root}${sep}`)) return instance.service
     }
-    return null
+    const owner = await findProjectForAbsolutePath(target)
+    return owner ? this.get(owner.projectId) : null
   }
 
   private sessionMap(service: LiveFileService): Map<string, any> {
@@ -138,16 +142,16 @@ export class ProjectLiveFileManager {
     const writeAgentFile = liveFileService.writeAgentFile.bind(liveFileService)
 
     liveFileService.readAgentFile = async (absolutePath: string) => {
-      const service = this.serviceForAbsolutePath(absolutePath)
+      const service = await this.serviceForAbsolutePath(absolutePath)
       return service ? service.readAgentFile(absolutePath) : readAgentFile(absolutePath)
     }
     liveFileService.accessAgentFile = async (absolutePath: string) => {
-      const service = this.serviceForAbsolutePath(absolutePath)
+      const service = await this.serviceForAbsolutePath(absolutePath)
       if (service) return service.accessAgentFile(absolutePath)
       return accessAgentFile(absolutePath)
     }
     liveFileService.writeAgentFile = async (absolutePath: string, content: string, baseContent?: string) => {
-      const service = this.serviceForAbsolutePath(absolutePath)
+      const service = await this.serviceForAbsolutePath(absolutePath)
       if (service) return service.writeAgentFile(absolutePath, content, baseContent)
       return writeAgentFile(absolutePath, content, baseContent)
     }

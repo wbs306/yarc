@@ -50,7 +50,7 @@ export interface ConversationMessage {
     documentTitle?: string
     currentResource?:
       | { type: 'paper'; paperId: string; title: string }
-      | { type: 'file'; path: string; name?: string }
+      | { type: 'file'; path: string; name?: string; projectId?: string }
     injected?: Array<{ type: 'paper' | 'file' | 'category' | 'search' | 'other'; label: string; detail?: string }>
     raw?: string
   }

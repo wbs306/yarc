@@ -22,18 +22,18 @@ test('project chats reference public global files through ../../', () => {
   })
 })
 
-test('protected global files and other workspaces are rejected with a notice', () => {
+test('protected global files are rejected with a notice', () => {
   const protectedFile = { type: 'file' as const, path: 'papers/p1/full.md' }
-  assert.equal(scopeChatResource(protectedFile, null, 'project-a').resource, null)
+  const result = scopeChatResource(protectedFile, null, 'project-a')
+  assert.equal(result.resource, null)
+  assert.match(result.notice, /受保护目录/)
+})
 
-  const projectFile = { type: 'file' as const, path: 'main.tex' }
-  const fromGlobal = scopeChatResource(projectFile, 'project-a', null)
-  assert.equal(fromGlobal.resource, null)
-  assert.match(fromGlobal.notice, /切换到该项目/)
-
-  const fromOtherProject = scopeChatResource(projectFile, 'project-a', 'project-b')
-  assert.equal(fromOtherProject.resource, null)
-  assert.match(fromOtherProject.notice, /其他科研项目/)
+test('research project files are referenced from global and other project chats', () => {
+  const projectFile = { type: 'file' as const, path: 'main.tex', name: 'main.tex' }
+  const expected = { resource: { ...projectFile, projectId: 'project-a' }, notice: '' }
+  assert.deepEqual(scopeChatResource(projectFile, 'project-a', null), expected)
+  assert.deepEqual(scopeChatResource(projectFile, 'project-a', 'project-b'), expected)
 })
 
 test('public shared paths exclude protected roots, hidden segments and traversal', () => {

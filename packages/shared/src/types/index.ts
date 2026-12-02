@@ -336,7 +336,11 @@ export interface AgentInteractionResolved {
 
 export type CurrentChatResource =
   | { type: 'paper'; paperId: string; title: string }
-  | { type: 'file'; path: string; name?: string }
+  /**
+   * path is relative to the owning workspace. projectId marks a file of another
+   * research project; the API rewrites it relative to the conversation workspace.
+   */
+  | { type: 'file'; path: string; name?: string; projectId?: string }
 
 export type ThinkingLevel = 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
 export type ChatThinkingLevel = 'off' | ThinkingLevel

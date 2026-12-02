@@ -1832,18 +1832,33 @@ const selectWorkspaceFile = async (node: FileNode) => {
   }
 }
 
-const resolveWorkspaceFileReference = async (rawPath: string): Promise<string | null> => {
+type WorkspaceFileTarget = { projectId: string | null; path: string }
+
+// Ask the API which workspace owns a path written from the chat's workspace.
+const resolveWorkspaceFileTarget = async (rawPath: string): Promise<WorkspaceFileTarget | null> => {
   try {
     const result = await api.resolveFileReference(rawPath, chatWorkspaceProjectId())
     if (!result.file) return null
-    return result.file.scope === 'global' ? `../../${result.file.path}` : result.file.path
+    return result.file.scope === 'global'
+      ? { projectId: null, path: result.file.path }
+      : { projectId: result.file.projectId || chatWorkspaceProjectId(), path: result.file.path }
   } catch {
     return null
   }
 }
 
+// Markdown links only need a path that openWorkspaceFileReference accepts.
+const resolveWorkspaceFileReference = async (rawPath: string): Promise<string | null> => {
+  const target = await resolveWorkspaceFileTarget(rawPath)
+  if (!target) return null
+  if (target.projectId === chatWorkspaceProjectId()) return target.path
+  if (!target.projectId) return `../../${target.path}`
+  // Another research project: keep the reference, it is resolved again on open.
+  return normalizeFileReferencePath(rawPath)
+}
+
 const openWorkspaceFileReference = async (rawPath: string) => {
-  let referencePath = normalizeFileReferencePath(rawPath)
+  const referencePath = normalizeFileReferencePath(rawPath)
   if (isMobile.value) {
     mobileChat.value = false
     mobileSidebar.value = false
@@ -1856,21 +1871,30 @@ const openWorkspaceFileReference = async (rawPath: string) => {
     return
   }
 
+  const chatProjectId = chatWorkspaceProjectId()
   const isAbsoluteReference = referencePath.startsWith('/')
     || /^[A-Za-z]:\//.test(referencePath)
     || referencePath.startsWith('//')
-  if (isAbsoluteReference) {
-    const resolvedPath = await resolveWorkspaceFileReference(referencePath)
-    referencePath = resolvedPath ? normalizeFileReferencePath(resolvedPath) : null
-    if (!referencePath) {
+  // Absolute paths and files of other research projects (../<directoryName>/
+  // from a project chat, projects/<directoryName>/ from a global chat) are
+  // resolved by the API to their owning workspace.
+  const needsResolution = isAbsoluteReference
+    || (referencePath.startsWith('../') && !referencePath.startsWith('../../'))
+    || (!chatProjectId && referencePath.startsWith('projects/'))
+  let target: WorkspaceFileTarget | null
+  if (needsResolution) {
+    target = await resolveWorkspaceFileTarget(referencePath)
+    if (!target) {
       filesError.value = `文件不存在或不可访问：${rawPath}`
       return
     }
+  } else {
+    target = referencePath.startsWith('../../')
+      ? { projectId: null, path: referencePath.slice('../../'.length) }
+      : { projectId: chatProjectId, path: referencePath }
   }
 
-  const sharedReference = referencePath.startsWith('../../')
-  const path = sharedReference ? referencePath.slice('../../'.length) : referencePath
-  const projectId = sharedReference ? null : chatWorkspaceProjectId()
+  const { projectId, path } = target
   filesError.value = ''
   let loadingToken: symbol | null = null
   const showTreeLoading = () => {

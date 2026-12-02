@@ -7,7 +7,7 @@ import { projectChangePath } from '../lib/project-change-path.js'
 import { isDefaultIgnoredDataPath } from '../lib/data-sync-policy.js'
 import { sseHub } from '../lib/sse.js'
 import { AppError } from '../lib/errors.js'
-import { normalizeProjectRelativePath, resolveProjectPath, resolveProjectRoot } from '../lib/project-path.js'
+import { findProjectForAbsolutePath, normalizeProjectRelativePath, resolveProjectPath, resolveProjectRoot } from '../lib/project-path.js'
 import { normalizePublicSharedFilePath, resolvePublicSharedFileReference } from './global-shared-file.service.js'
 import { getDataChangeWatcher, type DataChangeKind } from './data-change-watcher.js'
 import { projectHistoryService } from './project-history.service.js'
@@ -68,6 +68,16 @@ const isAbsoluteReference = (value: string) => isAbsolute(value)
   || value.startsWith('\\\\')
   || value.startsWith('//')
 
+export const resolveProjectFileReference = async (projectId: string, path: string): Promise<ResolvedWorkspaceFileReference | null> => {
+  try {
+    const resolved = await resolveProjectPath(projectId, path)
+    const info = await lstat(resolved.fullPath)
+    return info.isFile() ? { scope: 'project', projectId, path: resolved.relativePath } : null
+  } catch {
+    return null
+  }
+}
+
 export class ProjectFileService {
   constructor(private readonly eagerTreeLimit = DEFAULT_EAGER_TREE_LIMIT) {}
 
@@ -90,17 +100,16 @@ export class ProjectFileService {
     const globalRoot = resolve(config.filesDir)
     const normalizedPath = rawPath.replace(/\\/g, '/')
 
+    // Files of other research projects, as an absolute path or ../<directoryName>/...
+    if (isAbsoluteReference(rawPath) || normalizedPath.startsWith('../')) {
+      const target = isAbsoluteReference(rawPath) ? resolve(rawPath) : resolve(root, ...normalizedPath.split('/'))
+      const owner = isInside(root, target) ? null : await findProjectForAbsolutePath(target)
+      if (owner) return resolveProjectFileReference(owner.projectId, owner.relativePath)
+    }
+
     if (isAbsoluteReference(rawPath)) {
       const target = resolve(rawPath)
-      if (isInside(root, target)) {
-        try {
-          const resolved = await resolveProjectPath(projectId, relative(root, target).replace(/\\/g, '/'))
-          const info = await lstat(resolved.fullPath)
-          return info.isFile() ? { scope: 'project', path: resolved.relativePath } : null
-        } catch {
-          return null
-        }
-      }
+      if (isInside(root, target)) return resolveProjectFileReference(projectId, relative(root, target).replace(/\\/g, '/'))
       if (isInside(globalRoot, target)) {
         try {
           await assertGlobalFilesPathSafe(globalRoot, target)
@@ -128,13 +137,7 @@ export class ProjectFileService {
       }
     }
 
-    try {
-      const resolved = await resolveProjectPath(projectId, rawPath)
-      const info = await lstat(resolved.fullPath)
-      return info.isFile() ? { scope: 'project', path: resolved.relativePath } : null
-    } catch {
-      return null
-    }
+    return resolveProjectFileReference(projectId, rawPath)
   }
 
   private isExcludedTreePath(path: string) {

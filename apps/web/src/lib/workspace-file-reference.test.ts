@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   linkifyWorkspaceFileReferences,
   normalizeFileReferencePath,
+  normalizeOtherProjectFileReferencePath,
   normalizeProjectSharedFileReferencePath,
   normalizeWorkspaceFileReferencePath,
   parseMarkdownFileReferenceHref,
@@ -24,6 +25,18 @@ test('accepts only the project shared-data reference form', () => {
   assert.equal(normalizeProjectSharedFileReferencePath('../../notes/../plan.md'), null)
   assert.equal(normalizeProjectSharedFileReferencePath('../../papers/paper.pdf'), null)
   assert.equal(normalizeProjectSharedFileReferencePath('../../.hidden/plan.md'), null)
+})
+
+test('accepts ../<directoryName>/ references to other research projects', () => {
+  assert.equal(normalizeOtherProjectFileReferencePath('../survey-2024/notes/plan.md'), '../survey-2024/notes/plan.md')
+  assert.equal(normalizeFileReferencePath('..\\survey-2024\\main.tex'), '../survey-2024/main.tex')
+  assert.equal(normalizeOtherProjectFileReferencePath('../survey-2024'), null)
+  assert.equal(normalizeOtherProjectFileReferencePath('../../notes/plan.md'), null)
+  assert.equal(normalizeOtherProjectFileReferencePath('../Survey/plan.md'), null)
+  assert.equal(normalizeOtherProjectFileReferencePath('../survey/../plan.md'), null)
+  assert.equal(normalizeOtherProjectFileReferencePath('../survey/.git/config'), null)
+  const markdown = linkifyWorkspaceFileReferences('See [FILE:../survey/main.tex].')
+  assert.equal(parseWorkspaceFileReferenceHref(markdown.match(/\((#workspace-file=[^)]+)\)/)?.[1]), '../survey/main.tex')
 })
 
 test('linkifies and parses shared-data references without changing their scope marker', () => {

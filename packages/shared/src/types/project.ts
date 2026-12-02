@@ -64,6 +64,8 @@ export interface ProjectSummary extends Project {
 export interface ResolvedWorkspaceFileReference {
   scope: 'global' | 'project'
   path: string
+  /** Owning research project when scope is 'project'; may differ from the requesting workspace. */
+  projectId?: string
 }
 
 export interface ProjectGitFileStatus {

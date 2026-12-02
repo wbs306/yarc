@@ -27,6 +27,7 @@ import { DEFAULT_CHAT_SYSTEM_PROMPT } from '../lib/prompts.js'
 import { agentInteractionRegistry } from '../lib/agent-interaction-registry.js'
 import { liveFileService } from './live-file.service.js'
 import { resolvePublicSharedFileReference } from './global-shared-file.service.js'
+import { findProjectForAbsolutePath, resolveProjectPath } from '../lib/project-path.js'
 import { persistFailedPromptIfMissing } from './pi-failed-turn.js'
 import { loadMineruContentListV2, renderSummaryMarkdownFromV2 } from '../lib/mineru-content-v2.js'
 import { PiRuntimeRegistry } from './pi-runtime-registry.js'
@@ -3251,8 +3252,17 @@ export class PiService {
       const relativePath = relative(resolve(cwd), target).replace(/\\/g, '/')
       if (relativePath !== '..' && !relativePath.startsWith('../')) return target
 
+      // Other research projects are reachable read/write, e.g. ../<directoryName>/notes.md
+      // from a project root. Validate like Project File paths (.git, symlinks);
+      // liveFileService then routes the access to that project's live-file service.
+      const project = await findProjectForAbsolutePath(target)
+      if (project) {
+        await resolveProjectPath(project.projectId, project.relativePath, { allowMissing: true })
+        return target
+      }
+
       const sharedPath = resolvePublicSharedFileReference(relativePath)
-      if (!sharedPath) throw new Error('Path is outside the current project workspace')
+      if (!sharedPath) throw new Error('Path is outside the current workspace, other research projects and public data files')
       const sharedTarget = resolve(config.filesDir, sharedPath)
       await assertGlobalFilesPathSafe(config.filesDir, sharedTarget)
       return sharedTarget

@@ -1,5 +1,5 @@
 import { lstat, realpath } from 'node:fs/promises'
-import { dirname, isAbsolute, resolve, sep } from 'node:path'
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { prisma } from '@yarc/db'
 import { config } from './config.js'
 import { AppError } from './errors.js'
@@ -52,6 +52,26 @@ export const resolveProjectRoot = async (projectId: string, requireExists = true
     throw new AppError('PROJECT_WORKSPACE_MISSING', 'Project workspace is missing or unsafe', 409)
   }
   return { project, root }
+}
+
+/**
+ * Find the registered research project whose directory contains an absolute
+ * path, e.g. `../<directoryName>/notes.md` resolved from another project root.
+ * Only locates the owner; callers validate the relative path with
+ * resolveProjectPath (traversal, .git, symlinks) before touching the disk.
+ */
+export const findProjectForAbsolutePath = async (absolutePath: string) => {
+  const projectsDir = resolve(config.projectsDir)
+  const target = resolve(absolutePath)
+  if (!target.startsWith(`${projectsDir}${sep}`)) return null
+  const [directoryName, ...rest] = relative(projectsDir, target).split(sep)
+  try {
+    validateProjectDirectoryName(directoryName)
+  } catch {
+    return null
+  }
+  const project = await prisma.project.findUnique({ where: { directoryName }, select: { id: true } })
+  return project ? { projectId: project.id, relativePath: rest.join('/') } : null
 }
 
 export const resolveProjectPath = async (projectId: string, relativePath = '', options: { allowMissing?: boolean } = {}) => {

@@ -2,14 +2,18 @@ import { Hono } from 'hono'
 import { readFile, stat } from 'node:fs/promises'
 import { createReadStream } from 'node:fs'
 import { Readable } from 'node:stream'
-import { extname } from 'node:path'
+import { extname, resolve } from 'node:path'
+import type { ResolvedWorkspaceFileReference } from '@yarc/shared'
 import { fileService } from '../services/file.service.js'
+import { resolveProjectFileReference } from '../services/project-file.service.js'
 import { liveFileService } from '../services/live-file.service.js'
 import { piService } from '../services/pi.service.js'
 import { isPiRuntimeResourcePath } from '../lib/data-sync-policy.js'
 import { OFFICE_VIEW_MODES, runOfficeView } from '../lib/office-preview.js'
 import { openWithSystemApp } from '../lib/system-open.js'
 import { AppError } from '../lib/errors.js'
+import { config } from '../lib/config.js'
+import { findProjectForAbsolutePath } from '../lib/project-path.js'
 
 const files = new Hono()
 
@@ -44,8 +48,14 @@ files.get('/index', async (c) => {
 })
 
 files.get('/resolve-reference', async (c) => {
-  const raw = c.req.query('path') || ''
-  return c.json({ file: await fileService.resolveFileReference(raw) })
+  const raw = (c.req.query('path') || '').trim()
+  // Global conversations run in DATA_DIR and may reference research project
+  // files (projects/<directoryName>/... by default, or an absolute path).
+  const owner = raw ? await findProjectForAbsolutePath(resolve(config.dataDir, raw)) : null
+  if (owner) return c.json({ file: await resolveProjectFileReference(owner.projectId, owner.relativePath) })
+  const path = await fileService.resolveFileReference(raw)
+  const file: ResolvedWorkspaceFileReference | null = path ? { scope: 'global', path } : null
+  return c.json({ file })
 })
 
 files.get('/content', async (c) => {

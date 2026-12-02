@@ -65,10 +65,25 @@ export const normalizeProjectSharedFileReferencePath = (input?: string | null): 
   return `../../${segments.join('/')}`
 }
 
+// Project agents may reference another research project from their own root as
+// ../<directoryName>/path. Only the shape is checked here; the API resolves the
+// owning project when the link is opened.
+export const normalizeOtherProjectFileReferencePath = (input?: string | null): string | null => {
+  if (!input) return null
+  const value = input.trim().replace(/\\/g, '/')
+  if (!value || /[\u0000-\u001f\u007f]/.test(value) || !value.startsWith('../') || value.startsWith('../../')) return null
+
+  const segments = value.slice('../'.length).split('/')
+  if (segments.length < 2 || segments.some(segment => !segment || segment === '.' || segment === '..' || segment === '.git')) return null
+  if (!/^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/.test(segments[0])) return null
+  return `../${segments.join('/')}`
+}
+
 export const normalizeFileReferencePath = (input?: string | null): string | null =>
   normalizeAbsoluteFileReferencePath(input)
   || normalizeWorkspaceFileReferencePath(input)
   || normalizeProjectSharedFileReferencePath(input)
+  || normalizeOtherProjectFileReferencePath(input)
 
 export const parseWorkspaceFileReferenceHref = (href?: string | null): string | null => {
   if (!href?.startsWith(WORKSPACE_FILE_REFERENCE_PREFIX)) return null

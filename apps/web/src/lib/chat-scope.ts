@@ -21,8 +21,10 @@ export type ScopedChatResource =
  *
  * The chat scope (global or one project) is independent of the visible page,
  * while file paths in a message are resolved relative to the conversation's
- * workspace. A file owned by another workspace must therefore be translated
- * (public global files become ../../ references in a project chat) or rejected.
+ * workspace. A file owned by another workspace must therefore be translated:
+ * public global files become ../../ references in a project chat, and files of
+ * a research project carry its projectId so the API can rewrite the path for
+ * the chat's workspace. Protected global files are rejected.
  *
  * @param resourceProjectId Workspace owning a file resource; null for the global data root.
  * @param chatProjectId Workspace of the active chat; null for global conversations.
@@ -33,15 +35,8 @@ export const scopeChatResource = (
   chatProjectId: string | null,
 ): ScopedChatResource => {
   if (resource.type === 'paper' || resourceProjectId === chatProjectId) return { resource, notice: '' }
-  if (chatProjectId && !resourceProjectId) {
-    return isPublicSharedFilePath(resource.path)
-      ? { resource: { ...resource, path: `../../${resource.path}` }, notice: '' }
-      : { resource: null, notice: '当前文件位于受保护目录，项目对话无法通过 @current 引用' }
-  }
-  return {
-    resource: null,
-    notice: chatProjectId
-      ? '当前文件属于其他科研项目，请切换到该项目的对话后再使用 @current'
-      : '当前文件属于科研项目，请将对话切换到该项目后再使用 @current',
-  }
+  if (resourceProjectId) return { resource: { ...resource, projectId: resourceProjectId }, notice: '' }
+  return isPublicSharedFilePath(resource.path)
+    ? { resource: { ...resource, path: `../../${resource.path}` }, notice: '' }
+    : { resource: null, notice: '当前文件位于受保护目录，项目对话无法通过 @current 引用' }
 }

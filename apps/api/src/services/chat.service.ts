@@ -6,7 +6,9 @@ import { searchService } from './search.service.js'
 import { embeddingService } from './embedding.service.js'
 import { piService } from './pi.service.js'
 import { ensureAgentWorkspace } from '../lib/agent-workspace.js'
-import { resolveConversationWorkspace } from '../lib/conversation-workspace.js'
+import { relative, resolve } from 'node:path'
+import { resolveConversationWorkspace, type ConversationWorkspace } from '../lib/conversation-workspace.js'
+import { findProjectForAbsolutePath, resolveProjectPath } from '../lib/project-path.js'
 import { resolvePublicSharedFileReference } from './global-shared-file.service.js'
 import type { ChatRequest, ChatEvent } from '@yarc/shared'
 
@@ -18,7 +20,7 @@ interface ChatContext {
   documentTitle?: string
   currentResource?:
     | { type: 'paper'; paperId: string; title: string }
-    | { type: 'file'; path: string; name?: string }
+    | { type: 'file'; path: string; name?: string; projectId?: string }
 }
 
 interface StoredContext {
@@ -270,6 +272,8 @@ export class ChatService {
     // @current is a request-scoped alias resolved by the frontend at send time.
     // It behaves like @paper for a library paper and @file for a workspace file.
     let currentFileRef: string | null = null
+    let workspace: ConversationWorkspace | null = null
+    const conversationWorkspace = async () => workspace ??= await resolveConversationWorkspace(conversationId)
     if (/@current\b/i.test(userContent)) {
       const current = context?.currentResource
       if (!current) throw new Error('使用 @current 时没有提供当前文件或文献库论文上下文')
@@ -284,6 +288,14 @@ export class ChatService {
       } else {
         currentFileRef = current.path.trim()
         if (!currentFileRef) throw new Error('@current 引用的文件路径为空')
+        // A file of another research project is rewritten relative to this
+        // conversation's workspace (../<directoryName>/... from a project root,
+        // projects/<directoryName>/... from DATA_DIR by default).
+        const currentWorkspace = current.projectId ? await conversationWorkspace() : null
+        if (current.projectId && currentWorkspace && current.projectId !== currentWorkspace.projectId) {
+          const owned = await resolveProjectPath(current.projectId, currentFileRef)
+          currentFileRef = relative(currentWorkspace.cwd, owned.fullPath).replace(/\\/g, '/')
+        }
         lines.push(`current_ref: file ${currentFileRef}`)
       }
     }
@@ -315,16 +327,16 @@ export class ChatService {
     if (readMatch?.[1]) fileRefs.push(readMatch[1])
 
     const uniqueFileRefs = [...new Set(fileRefs)]
-    const sharedFileRefs = uniqueFileRefs.filter(reference => reference.replace(/\\/g, '/').startsWith('../'))
-    for (const reference of sharedFileRefs) {
+    const outsideFileRefs = uniqueFileRefs.filter(reference => reference.replace(/\\/g, '/').startsWith('../'))
+    for (const reference of outsideFileRefs) {
       const normalizedReference = reference.replace(/\\/g, '/')
+      const { cwd, kind } = await conversationWorkspace()
+      // Files of other research projects may be referenced directly.
+      if (await findProjectForAbsolutePath(resolve(cwd, normalizedReference))) continue
+      if (kind !== 'project') throw new Error('项目外只能用 ../ 引用其他科研项目的文件')
       if (!resolvePublicSharedFileReference(normalizedReference)) {
-        throw new Error('跨工作区文件引用必须使用项目根目录到 data 根目录的 ../../ 路径')
+        throw new Error('跨工作区文件引用必须使用 ../<项目目录名>/ 或项目根目录到 data 根目录的 ../../ 路径')
       }
-    }
-    if (sharedFileRefs.length) {
-      const workspace = await resolveConversationWorkspace(conversationId)
-      if (workspace.kind !== 'project') throw new Error('项目外不能使用 ../../ 跨工作区文件引用')
     }
 
     if (uniqueFileRefs.length) stored.fileRefs = uniqueFileRefs
