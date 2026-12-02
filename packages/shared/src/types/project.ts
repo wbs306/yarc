@@ -7,7 +7,6 @@ export interface ProjectLatexBuild extends LatexBuild {
   targetId: string
   targetName: string
   sourceRoot: string
-  checkpointId?: string
 }
 
 export interface ProjectLatexTarget {

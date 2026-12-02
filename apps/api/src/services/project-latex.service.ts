@@ -4,13 +4,11 @@ import type { ProjectLatexBuild, ProjectLatexTarget } from '@yarc/shared'
 import { config } from '../lib/config.js'
 import { AppError } from '../lib/errors.js'
 import { normalizeProjectRelativePath, resolveProjectPath, resolveProjectRoot } from '../lib/project-path.js'
-import { projectHistoryService } from './project-history.service.js'
-import { projectGitService } from './project-git.service.js'
 import { projectLiveFileManager } from './project-live-file.service.js'
 import { latexService } from './latex.service.js'
 import { validateProjectLatexSettings } from '../lib/project-latex-settings.js'
 
-type BuildMetadata = Pick<ProjectLatexBuild, 'projectId' | 'targetId' | 'targetName' | 'entry' | 'sourceRoot' | 'checkpointId'>
+type BuildMetadata = Pick<ProjectLatexBuild, 'projectId' | 'targetId' | 'targetName' | 'entry' | 'sourceRoot'>
 
 // Only Project orchestration lives here. Queue, snapshots, Docker, diagnostics,
 // cancellation and SyncTeX all belong to the shared LatexService singleton.
@@ -35,57 +33,29 @@ export class ProjectLatexService {
     return target
   }
 
-  private async startTrackedBuild(input: {
-    projectId: string
-    targetId: string
-    targetName: string
-    entry: string
-    sourceRoot: string
+  private async startProjectBuild(input: BuildMetadata & {
     sourceRootFullPath: string
     entryName: string
     engine: ProjectLatexTarget['engine']
     flushPrefix?: string
-    checkpointMetadata: Record<string, unknown>
   }): Promise<ProjectLatexBuild> {
     await projectLiveFileManager.flushProject(input.projectId, input.flushPrefix)
-    await projectHistoryService.flushPending(input.projectId)
-    const git = await projectGitService.status(input.projectId).catch(() => null)
-    const checkpoint = await projectHistoryService.checkpoint(input.projectId, {
-      kind: 'build',
-      metadata: { ...input.checkpointMetadata, git: git ? { branch: git.branch, head: git.head } : null },
-      forceBoundary: true,
+    const build = await latexService.startWorkspaceBuild({
+      projectId: input.projectId,
+      path: input.entry,
+      sourceRoot: input.sourceRootFullPath,
+      entryName: input.entryName,
+      engine: input.engine,
+      onPruned: id => { this.builds.delete(id) },
     })
-
-    try {
-      const build = await latexService.startWorkspaceBuild({
-        projectId: input.projectId,
-        path: input.entry,
-        sourceRoot: input.sourceRootFullPath,
-        entryName: input.entryName,
-        engine: input.engine,
-        onPruned: id => { this.builds.delete(id) },
-        onSettled: async result => {
-          if (checkpoint) await projectHistoryService.updateCheckpointMetadata(input.projectId, checkpoint.id, {
-            buildId: result.id,
-            success: result.status === 'completed',
-            status: result.status,
-            ...(result.error ? { error: result.error } : {}),
-          })
-        },
-      })
-      this.builds.set(build.id, {
-        projectId: input.projectId,
-        targetId: input.targetId,
-        targetName: input.targetName,
-        entry: input.entry,
-        sourceRoot: input.sourceRoot,
-        ...(checkpoint ? { checkpointId: checkpoint.id } : {}),
-      })
-      return this.getBuild(input.projectId, build.id)
-    } catch (error) {
-      if (checkpoint) await projectHistoryService.updateCheckpointMetadata(input.projectId, checkpoint.id, { success: false, status: 'failed' }).catch(() => undefined)
-      throw error
-    }
+    this.builds.set(build.id, {
+      projectId: input.projectId,
+      targetId: input.targetId,
+      targetName: input.targetName,
+      entry: input.entry,
+      sourceRoot: input.sourceRoot,
+    })
+    return this.getBuild(input.projectId, build.id)
   }
 
   async startBuild(projectId: string, targetId: string): Promise<ProjectLatexBuild> {
@@ -102,7 +72,7 @@ export class ProjectLatexService {
     const entryInfo = await lstat(entryResolved.fullPath)
     if (!entryInfo.isFile() || entryInfo.isSymbolicLink()) throw new AppError('INVALID_LATEX_ENTRY', 'LaTeX entry must be a regular file', 400)
 
-    return this.startTrackedBuild({
+    return this.startProjectBuild({
       projectId,
       targetId,
       targetName: target.name,
@@ -112,7 +82,6 @@ export class ProjectLatexService {
       entryName: relEntry,
       engine: target.engine,
       flushPrefix: sourceRoot,
-      checkpointMetadata: { target: targetId, engine: target.engine },
     })
   }
 
@@ -126,7 +95,7 @@ export class ProjectLatexService {
     const entryInfo = await lstat(entryResolved.fullPath)
     if (!entryInfo.isFile() || entryInfo.isSymbolicLink()) throw new AppError('INVALID_LATEX_ENTRY', 'LaTeX entry must be a regular file', 400)
 
-    return this.startTrackedBuild({
+    return this.startProjectBuild({
       projectId,
       targetId: `file:${entry}`,
       targetName: entry,
@@ -135,7 +104,6 @@ export class ProjectLatexService {
       sourceRootFullPath: root,
       entryName: entry,
       engine,
-      checkpointMetadata: { target: entry, engine },
     })
   }
 

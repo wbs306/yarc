@@ -470,13 +470,6 @@ export class ProjectHistoryService {
     return checkpoint
   }
 
-  async updateCheckpointMetadata(projectId: string, checkpointId: string, metadata: Record<string, unknown>) {
-    const checkpoint = await this.getCheckpoint(projectId, checkpointId)
-    return prisma.projectHistoryCheckpoint.update({
-      where: { id: checkpoint.id }, data: { metadata: { ...((checkpoint.metadata || {}) as any), ...metadata } },
-    })
-  }
-
   private async projectStorageBytes(projectId: string) {
     const revisions = await prisma.projectHistoryRevision.findMany({
       where: { projectId, blobHash: { not: null } },

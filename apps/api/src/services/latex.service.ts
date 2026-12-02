@@ -47,13 +47,11 @@ export interface LatexWorkspaceCompileOptions {
   sourceRoot: string
   entryName: string
   engine: LatexEngine
-  onSettled?: (build: LatexBuild) => Promise<void>
   onPruned?: (id: string) => void
 }
 
 interface LatexBuildJob extends LatexBuild {
   projectId?: string
-  onSettled?: (build: LatexBuild) => Promise<void>
   onPruned?: (id: string) => void
   lastAccessedAt?: number
   jobDir: string
@@ -486,7 +484,6 @@ export class LatexService {
     const job: LatexBuildJob = {
       id,
       projectId: options.projectId,
-      onSettled: options.onSettled,
       onPruned: options.onPruned,
       path: options.path,
       entry: entryName,
@@ -549,7 +546,7 @@ export class LatexService {
           job.diagnostics = parseDiagnostics(job.logText)
         })
         .finally(async () => {
-          await this.notifySettled(job)
+          await this.recordSettledBuild(job)
           this.runningJobs -= 1
           void this.processQueue()
         })
@@ -615,11 +612,7 @@ export class LatexService {
     }
   }
 
-  private async notifySettled(job: LatexBuildJob) {
-    const callback = job.onSettled
-    job.onSettled = undefined
-    try { await callback?.(this.buildView(job)) }
-    catch { console.warn('[LaTeX] Could not update build history metadata') }
+  private async recordSettledBuild(job: LatexBuildJob) {
     if (!job.completedAt) return
     try {
       await markSettledLatexBuild(config.latexOutputDir, {
@@ -663,7 +656,7 @@ export class LatexService {
       job.completedAt = new Date().toISOString()
       const pendingIndex = this.pendingJobIds.indexOf(id)
       if (pendingIndex >= 0) this.pendingJobIds.splice(pendingIndex, 1)
-      await this.notifySettled(job)
+      await this.recordSettledBuild(job)
       return this.buildView(job)
     }
     if (job.status === 'running') {
