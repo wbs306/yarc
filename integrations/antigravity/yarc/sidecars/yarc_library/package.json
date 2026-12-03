@@ -1,0 +1,6 @@
+{
+  "name": "yarc_library",
+  "version": "0.13.0",
+  "type": "module",
+  "description": "YARC library sidecar panel"
+}

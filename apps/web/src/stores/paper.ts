@@ -53,6 +53,7 @@ export const usePaperStore = defineStore('paper', () => {
   let evtSource: EventSource | null = null
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let pageSuspended = false
+  let sseEnabled = false
 
   // Text selection context
   const selection = ref<{
@@ -99,10 +100,9 @@ export const usePaperStore = defineStore('paper', () => {
     }
   }
 
-  /** Start SSE connection (idempotent) */
-  const connectSSE = () => {
-    if (evtSource || pageSuspended) return
-    const source = new EventSource('/api/events')
+  const openSSE = () => {
+    if (!sseEnabled || evtSource || pageSuspended) return
+    const source = new EventSource('/api/events?paperReader=1')
     evtSource = source
     source.onmessage = (e) => {
       if (evtSource !== source) return
@@ -125,22 +125,22 @@ export const usePaperStore = defineStore('paper', () => {
       evtSource = null
       // Reconnect after 3s, unless the document has left the page.
       if (reconnectTimer) clearTimeout(reconnectTimer)
-      reconnectTimer = setTimeout(() => { reconnectTimer = null; connectSSE() }, 3000)
+      reconnectTimer = setTimeout(() => { reconnectTimer = null; openSSE() }, 3000)
     }
   }
 
+  const closeSSE = () => {
+    if (reconnectTimer) clearTimeout(reconnectTimer)
+    reconnectTimer = null
+    evtSource?.close()
+    evtSource = null
+  }
+  const connectSSE = () => { sseEnabled = true; openSSE() }
+  const disconnectSSE = () => { sseEnabled = false; closeSSE() }
+
   if (typeof window !== 'undefined') {
-    window.addEventListener('pagehide', () => {
-      pageSuspended = true
-      if (reconnectTimer) clearTimeout(reconnectTimer)
-      reconnectTimer = null
-      evtSource?.close()
-      evtSource = null
-    })
-    window.addEventListener('pageshow', () => {
-      pageSuspended = false
-      connectSSE()
-    })
+    window.addEventListener('pagehide', () => { pageSuspended = true; closeSSE() })
+    window.addEventListener('pageshow', () => { pageSuspended = false; openSSE() })
   }
 
   /** Fetch fresh status for one paper and update local state */
@@ -171,5 +171,6 @@ export const usePaperStore = defineStore('paper', () => {
     fetchPaper,
     deletePaper,
     connectSSE,
+    disconnectSSE,
   }
 })

@@ -1,0 +1,7 @@
+{
+  "name": "yarc",
+  "displayName": "YARC 文献",
+  "version": "0.13.0",
+  "description": "在 Antigravity 中检索、引用和管理 YARC 文献，并使用论文精读、NP 难性分析和研究选题 Skill。",
+  "suggestedPrompts": ["在我的 YARC 文献库中找相关论文，并按 YARC 的引用格式列出证据。", "用 YARC 在 Semantic Scholar 查找相关论文，按正文实际引用列出证据。"]
+}

@@ -32,6 +32,11 @@ export interface ImportJob {
   updatedAt: string
 }
 
+export type RemoteImportPolicy = {
+  allowExternal: boolean
+  downloadPdf: (url: string) => Promise<Buffer>
+}
+
 export class ImportJobService {
   private jobs = new Map<string, ImportJob>()
   private maxPdfBytes = 50 * 1024 * 1024
@@ -42,6 +47,7 @@ export class ImportJobService {
     requirePdf?: boolean
     extractMetadata?: boolean
     workspaceCwd?: string
+    remote?: RemoteImportPolicy
     removeFromSearchCategory?: {
       categoryId: string
       paperIds: string[]
@@ -72,7 +78,7 @@ export class ImportJobService {
     // not depend on whichever conversation is active when the job runs.
     const workspaceCwd = resolve(params.workspaceCwd || agentWorkspacePaths().cwd)
     setTimeout(() => {
-      this.run(job.id, params.papers, workspaceCwd).catch((err) => {
+      this.run(job.id, params.papers, workspaceCwd, params.remote).catch((err) => {
         const current = this.jobs.get(job.id)
         if (!current) return
         current.status = 'failed'
@@ -89,7 +95,7 @@ export class ImportJobService {
     return this.jobs.get(id) || null
   }
 
-  private async run(jobId: string, papers: any[], workspaceCwd: string) {
+  private async run(jobId: string, papers: any[], workspaceCwd: string, remote?: RemoteImportPolicy) {
     const job = this.jobs.get(jobId)
     if (!job) return
     job.status = 'running'
@@ -97,7 +103,7 @@ export class ImportJobService {
     this.emit(job, 'import-job-started')
 
     for (const paper of papers) {
-      const resolved = await this.resolveImportPaper(paper)
+      const resolved = remote && !remote.allowExternal ? { paper } : await this.resolveImportPaper(paper)
       const importPaper = resolved.paper
       if (resolved.warning) {
         job.warnings.push({ id: paper.id, title: paper.title, message: resolved.warning })
@@ -105,7 +111,7 @@ export class ImportJobService {
 
       try {
         this.emit(job, 'import-job-item-started', { paper: this.paperSummary(importPaper) })
-        const pdfBuffer = await this.resolvePdfBuffer(importPaper, workspaceCwd)
+        const pdfBuffer = await this.resolvePdfBuffer(importPaper, workspaceCwd, remote)
         if (!pdfBuffer) throw new Error('PDF download failed')
         const imported = await paperService.importFromSearchResult(
           importPaper,
@@ -257,7 +263,7 @@ export class ImportJobService {
     return null
   }
 
-  private async resolvePdfBuffer(paper: any, workspaceCwd: string): Promise<Buffer | null> {
+  private async resolvePdfBuffer(paper: any, workspaceCwd: string, remote?: RemoteImportPolicy): Promise<Buffer | null> {
     const base64 = typeof paper?.pdfBase64 === 'string' && paper.pdfBase64.trim()
       ? paper.pdfBase64
       : (typeof paper?.file === 'string' && paper.file.trim() ? paper.file : '')
@@ -271,6 +277,13 @@ export class ImportJobService {
       typeof paper?.url === 'string' && /\.pdf(?:[?#]|$)/i.test(paper.url) ? paper.url : undefined
     )
     if (!source || typeof source !== 'string') throw new Error('No PDF source available')
+
+    // Remote callers can upload bytes or download via the restricted transport.
+    // This also applies to URLs introduced by provider enrichment.
+    if (remote) {
+      if (!remote.allowExternal) throw new Error('External PDF downloads are disabled')
+      return remote.downloadPdf(source)
+    }
 
     const localBuffer = await this.tryReadLocalPdfSource(source, workspaceCwd)
     if (localBuffer) return localBuffer

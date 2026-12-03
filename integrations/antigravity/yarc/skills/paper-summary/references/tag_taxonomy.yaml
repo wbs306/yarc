@@ -1,0 +1,110 @@
+version: paper-tags-v1
+
+principles:
+  - Use coarse, reusable tags rather than paper-specific novelty phrases.
+  - Prefer combining existing tags over minting new canonical tags.
+  - Keep canonical tags lowercase and slash-delimited.
+  - Treat tags as machine-readable metadata for Base filtering and local lookup.
+  - Use hardness tags only when the paper explicitly supports the claim.
+  - Treat the note YAML `tags:` list as the canonical machine-readable retrieval metadata.
+
+hierarchy:
+  policy: yaml-tags-canonical
+  notes:
+    - YAML frontmatter tags are the source of truth.
+    - The dimensions below define the canonical tags available in this plugin.
+    - Treat dimensions such as domain, task, problem, hardness, year, and complexity as orthogonal facets rather than one inheritance tree.
+
+dimensions:
+  domain:
+    description: Broad research theme or application domain.
+    max_per_paper: 3
+    tags:
+      - domain/aoi
+      - domain/charging
+      - domain/digital-twin
+      - domain/edge-ai
+      - domain/fabric
+      - domain/mec
+      - domain/nfv
+      - domain/uav
+      - domain/wearable
+      - domain/wpt
+
+  task:
+    description: What the paper is trying to do.
+    max_per_paper: 3
+    tags:
+      - task/configuration
+      - task/data-collection
+      - task/deployment
+      - task/migration
+      - task/offloading
+      - task/partitioning
+      - task/path-planning
+      - task/placement
+      - task/resource-allocation
+      - task/scheduling
+      - task/service-provisioning
+      - task/trajectory-design
+
+  problem:
+    description: Problem family or optimization structure.
+    max_per_paper: 2
+    tags:
+      - problem/assignment
+      - problem/combinatorial-optimization
+      - problem/control
+      - problem/covering
+      - problem/graph-optimization
+      - problem/matching
+      - problem/mixed-integer
+      - problem/packing
+      - problem/routing
+
+  hardness:
+    description: Explicit hardness class supported by the paper.
+    max_per_paper: 1
+    tags:
+      - hardness/np-complete
+      - hardness/np-hard
+
+  year:
+    description: Publication year for chronological retrieval.
+    max_per_paper: 1
+    tags:
+      - year/2019
+      - year/2020
+      - year/2021
+      - year/2022
+      - year/2023
+      - year/2024
+      - year/2025
+      - year/2026
+
+  complexity:
+    description: Stable difficulty source or systems-level constraint.
+    max_per_paper: 2
+    tags:
+      - complexity/coupled-constraints
+      - complexity/distributed
+      - complexity/mobility
+      - complexity/real-time
+      - complexity/resource-constrained
+      - complexity/uncertainty
+
+new_tag_gate:
+  description: Only propose a candidate tag when existing tags cannot express the paper cleanly.
+  must_satisfy_at_least: 2
+  checks:
+    - It will likely cover at least 5 papers in this project.
+    - It cannot be expressed well by combining existing canonical tags.
+    - It is a stable retrieval entry the user would intentionally browse.
+    - Its meaning is likely to remain stable for years rather than track a short-lived term.
+
+note_contract:
+  canonical_metadata: tags
+  keep_human_category_line: true
+  notes:
+    - Keep the human-readable `类别` line after YAML frontmatter.
+    - Do not scatter ad hoc hashtags throughout the note body.

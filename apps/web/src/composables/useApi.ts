@@ -439,10 +439,10 @@ export function useApi() {
         params: { source: 'ieee', ieee_mode: 'article_abstract', article_number: articleNumber },
       }),
 
-    resolvePaperReferences: (references: PaperReferenceInput[]) =>
+    resolvePaperReferences: (references: PaperReferenceInput[], localOnly = false) =>
       request<{ results: PaperReferenceResolution[] }>('/search/resolve', {
         method: 'POST',
-        body: JSON.stringify({ references }),
+        body: JSON.stringify({ references, localOnly }),
       }),
 
     createTemporaryPdf: (url: string, title?: string) =>

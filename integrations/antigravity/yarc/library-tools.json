@@ -1,0 +1,308 @@
+[
+  {
+    "name": "yarc_search_papers",
+    "label": "Search and Process Papers",
+    "description": "Search papers and process external results. action=search searches papers and defaults to IEEE for external searches; action=abstract gets a complete external abstract; action=preview temporarily downloads and MinerU-parses one or more PDFs, returning a workspace-relative Markdown path in YARC chat or inline Markdown in MCP when status=ready. Only in YARC chat, use the built-in read tool with the exact returned path. For batch previews, each papers item may override mode, startPage, endPage, maxChars, async, and retryFailed; top-level values are defaults. If an item has a temporaryId, retrying checks/waits for that existing parse even when async=true, so do not start a new preview. action=import queues a formal library import. Use import only when the user explicitly asks to save/import a paper.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "action": {
+          "anyOf": [
+            {"type":"string","const":"search"},
+            {"type":"string","const":"abstract"},
+            {"type":"string","const":"preview"},
+            {"type":"string","const":"import"}
+          ],
+          "description": "Action: search, abstract, preview, or import. Defaults to search."
+        },
+        "query": {"type":"string","description":"Search query for action=search"},
+        "source": {
+          "anyOf": [
+            {"type":"string","const":"local"},
+            {"type":"string","const":"ieee"},
+            {"type":"string","const":"semantic_scholar"}
+          ],
+          "description": "Search/source provider. Defaults to ieee for external searches; use local for the library and semantic_scholar for broader searches."
+        },
+        "paperId": {
+          "type": "string",
+          "description": "Local paper ID for local search, or Semantic Scholar paperId for abstract/preview/import"
+        },
+        "articleNumber": {"type":"string","description":"IEEE article number for abstract/preview/import"},
+        "doi": {"type":"string","description":"DOI used to identify an external paper"},
+        "arxivId": {"type":"string","description":"arXiv identifier used to identify an external paper"},
+        "url": {
+          "type": "string",
+          "description": "External landing page or direct PDF URL when supplied by a search result"
+        },
+        "pdfUrl": {"type":"string","description":"Direct PDF URL for action=preview or action=import"},
+        "field": {
+          "anyOf": [
+            {"type":"string","const":"all"},
+            {"type":"string","const":"title"},
+            {"type":"string","const":"author"},
+            {"type":"string","const":"year"},
+            {"type":"string","const":"abstract"},
+            {"type":"string","const":"journal"},
+            {"type":"string","const":"venue"}
+          ]
+        },
+        "page": {"type":"number"},
+        "limit": {"type":"number"},
+        "yearFrom": {"type":"number"},
+        "yearTo": {"type":"number"},
+        "earlyAccess": {"type":"boolean","description":"IEEE only: return Early Access Articles"},
+        "publication": {"type":"string","description":"IEEE only: top venue alias or exact publication title"},
+        "paper": {
+          "type": "object",
+          "patternProperties": {"^.*$":{}},
+          "description": "A single paper object copied from action=search"
+        },
+        "papers": {
+          "type": "array",
+          "items": {"type":"object","patternProperties":{"^.*$":{}}},
+          "minItems": 1,
+          "description": "Paper objects for action=preview or action=import. For preview, each item may include temporaryId, mode, startPage, endPage, maxChars, async, and retryFailed; top-level values are defaults. When papers has one item the response stays the same as the single-paper form."
+        },
+        "temporaryId": {"type":"string","description":"Temporary preview ID returned by an earlier preview call"},
+        "async": {
+          "type": "boolean",
+          "description": "For a new preview: return parsing status immediately instead of waiting. When retrying an existing temporaryId, the tool checks/waits for that parse even if async=true."
+        },
+        "retryFailed": {"type":"boolean","description":"For preview: restart a previously failed temporary parse"},
+        "mode": {
+          "anyOf": [
+            {"type":"string","const":"metadata"},
+            {"type":"string","const":"abstract"},
+            {"type":"string","const":"pages"},
+            {"type":"string","const":"full_text"}
+          ],
+          "description": "For preview: metadata, abstract, pages, or full_text. In a batch, set this per papers item when needed. YARC chat returns a view path; MCP returns Markdown inline."
+        },
+        "startPage": {"type":"number","description":"For preview mode=pages; in a batch, set per papers item"},
+        "endPage": {"type":"number","description":"For preview mode=pages; in a batch, set per papers item"},
+        "maxChars": {"type":"number","description":"For preview; in a batch, set per papers item"},
+        "category": {"type":"string","description":"Library category for action=import"},
+        "parentCategory": {"type":"string","description":"Parent library category for action=import"},
+        "categoryId": {"type":"string","description":"Existing library category ID for action=import"},
+        "requirePdf": {
+          "type": "boolean",
+          "description": "For import: default true; fail items without a usable PDF instead of saving metadata only"
+        },
+        "extractMetadata": {"type":"boolean","description":"For import: extract/enrich metadata from PDF; default false"},
+        "removeFromSearchCategory": {
+          "type": "object",
+          "required": ["categoryId","paperIds"],
+          "properties": {"categoryId":{"type":"string"},"paperIds":{"type":"array","items":{"type":"string"}}}
+        }
+      }
+    }
+  },
+  {
+    "name": "yarc_categories",
+    "label": "Manage Categories",
+    "description": "Unified category management. Actions: list (show tree), create (new category), update (rename/move, supports batch), delete (remove, supports batch). Use type=\"library\" for papers or type=\"search\" for search collections.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["action"],
+      "properties": {
+        "action": {
+          "anyOf": [
+            {"type":"string","const":"list"},
+            {"type":"string","const":"create"},
+            {"type":"string","const":"update"},
+            {"type":"string","const":"delete"}
+          ],
+          "description": "Action: list, create, update, or delete"
+        },
+        "type": {
+          "anyOf": [{"type":"string","const":"library"},{"type":"string","const":"search"}],
+          "description": "Category type: \"library\" (default) or \"search\""
+        },
+        "name": {"type":"string","description":"Category name (required for create)"},
+        "parentId": {"type":"string","description":"Parent category ID (for create/update)"},
+        "color": {"type":"string","description":"Color code (library only)"},
+        "id": {"type":"string","description":"Category ID (single operation)"},
+        "ids": {"type":"array","items":{"type":"string"},"description":"Category IDs (batch operation)"}
+      }
+    }
+  },
+  {
+    "name": "yarc_papers",
+    "label": "Manage Papers",
+    "description": "Unified paper management. Actions: list (query papers), read (read local parsed PDF content), save (batch save to library/search), classify (batch move to category), update (batch update metadata), delete (batch delete with cascade). Use type=\"library\" for local papers or type=\"search\" for search collections. For formal external PDF imports, prefer yarc_search_papers action=import; the legacy save type=library importPdf=true path remains compatible.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["action"],
+      "properties": {
+        "action": {
+          "anyOf": [
+            {"type":"string","const":"list"},
+            {"type":"string","const":"read"},
+            {"type":"string","const":"save"},
+            {"type":"string","const":"classify"},
+            {"type":"string","const":"update"},
+            {"type":"string","const":"delete"}
+          ],
+          "description": "Action: list, read, save, classify, update, or delete"
+        },
+        "type": {
+          "anyOf": [{"type":"string","const":"library"},{"type":"string","const":"search"}],
+          "description": "Paper type: \"library\" (default) or \"search\""
+        },
+        "categoryId": {"type":"string","description":"Filter by category ID"},
+        "query": {"type":"string","description":"Search query"},
+        "page": {"type":"number"},
+        "limit": {"type":"number"},
+        "includeAbstract": {"type":"boolean"},
+        "mode": {
+          "anyOf": [
+            {"type":"string","const":"metadata"},
+            {"type":"string","const":"summary"},
+            {"type":"string","const":"pages"},
+            {"type":"string","const":"chunks"},
+            {"type":"string","const":"full_text"}
+          ],
+          "description": "For action=read: metadata, summary, pages, chunks, or full_text"
+        },
+        "startPage": {"type":"number","description":"For action=read mode=pages: start page"},
+        "endPage": {"type":"number","description":"For action=read mode=pages: end page"},
+        "maxChars": {"type":"number","description":"For action=read: maximum returned characters; capped at 40000"},
+        "papers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["title"],
+            "properties": {
+              "id": {"type":"string"},
+              "title": {"type":"string"},
+              "authors": {"type":"array","items":{"type":"string"}},
+              "year": {"type":"number"},
+              "abstract": {"type":"string"},
+              "doi": {"type":"string"},
+              "arxivId": {"type":"string"},
+              "url": {"type":"string"},
+              "pdfUrl": {
+                "type": "string",
+                "description": "PDF source when importing: HTTP(S) URL, file:// URL, or local path. Local paths are only supported in YARC chat; use pdfBase64 for local files in MCP."
+              },
+              "pdfPath": {
+                "type": "string",
+                "description": "Local PDF path or file:// URL when importing. Only supported in YARC chat; for MCP, send the PDF bytes as pdfBase64."
+              },
+              "pdfBase64": {"type":"string","description":"Base64-encoded PDF content when importPdf=true."},
+              "file": {"type":"string","description":"Deprecated alias for pdfBase64."},
+              "fileName": {"type":"string","description":"Original PDF file name for base64/local imports."},
+              "journal": {"type":"string"},
+              "venue": {"type":"string"},
+              "source": {
+                "anyOf": [
+                  {"type":"string","const":"local"},
+                  {"type":"string","const":"ieee"},
+                  {"type":"string","const":"semantic_scholar"}
+                ]
+              },
+              "articleNumber": {"type":"string"},
+              "publicationNumber": {"type":"string"},
+              "contentType": {"type":"string"},
+              "provider": {"type":"string"},
+              "isEarlyAccess": {"type":"boolean"},
+              "citationCount": {"anyOf":[{"type":"number"},{"type":"null"}]},
+              "referenceCount": {"anyOf":[{"type":"number"},{"type":"null"}]},
+              "publicationDate": {"anyOf":[{"type":"string"},{"type":"null"}]},
+              "publicationTypes": {"type":"array","items":{"type":"string"}},
+              "fieldsOfStudy": {"type":"array","items":{"type":"string"}},
+              "openAccessPdf": {},
+              "tldr": {"anyOf":[{"type":"string"},{"type":"null"}]},
+              "paperId": {"type":"string","description":"Semantic Scholar paperId"},
+              "similarity": {"type":"number"},
+              "pageNumber": {"anyOf":[{"type":"number"},{"type":"null"}]}
+            }
+          },
+          "description": "Papers to save (batch)"
+        },
+        "category": {"type":"string","description":"Category name (auto-create)"},
+        "parentCategory": {"type":"string","description":"Parent category name"},
+        "importPdf": {
+          "type": "boolean",
+          "description": "For save type=library: import PDFs server-side from each paper pdfBase64/file, pdfPath, pdfUrl, openAccessPdf.url, or url"
+        },
+        "requirePdf": {"type":"boolean","description":"For importPdf: skip papers whose PDF import fails (default true)"},
+        "extractMetadata": {
+          "type": "boolean",
+          "description": "For importPdf: extract/enrich metadata from the PDF; default false to preserve provided metadata and go directly to MinerU + embedding"
+        },
+        "removeFromSearchCategory": {
+          "type": "object",
+          "required": ["categoryId","paperIds"],
+          "properties": {
+            "categoryId": {"type":"string","description":"Search category ID to remove from"},
+            "paperIds": {"type":"array","items":{"type":"string"},"description":"Search paper IDs to remove"}
+          },
+          "description": "Remove papers from search category after saving to library"
+        },
+        "paperIds": {"type":"array","items":{"type":"string"},"description":"Paper IDs (batch)"},
+        "paperId": {"type":"string","description":"Paper ID (single)"},
+        "title": {"type":"string"},
+        "authors": {"type":"array","items":{"type":"string"}},
+        "year": {"type":"number"},
+        "abstract": {"type":"string"},
+        "doi": {"type":"string"},
+        "arxivId": {"type":"string"},
+        "url": {"type":"string"}
+      }
+    }
+  },
+  {
+    "name": "yarc_notes",
+    "label": "Manage Notes",
+    "description": "Unified note management. Actions: list, create, update, delete, and sync. Summary notes can be written directly when the user requests a paper summary; organized notes should be drafted and reviewed before writing. sync imports existing linked Markdown files into database notes and accepts paperId or paperIds.",
+    "inputSchema": {
+      "type": "object",
+      "required": ["action"],
+      "properties": {
+        "action": {
+          "anyOf": [
+            {"type":"string","const":"list"},
+            {"type":"string","const":"create"},
+            {"type":"string","const":"update"},
+            {"type":"string","const":"delete"},
+            {"type":"string","const":"sync"}
+          ],
+          "description": "Action: list, create, update, delete, or sync"
+        },
+        "paperId": {"type":"string","description":"Paper ID (required for list/create; sync accepts this or paperIds)"},
+        "paperIds": {
+          "type": "array",
+          "items": {"type":"string"},
+          "maxItems": 100,
+          "description": "Paper IDs for sync (maximum 100)"
+        },
+        "title": {"type":"string","description":"Note title"},
+        "content": {"type":"string","description":"Note content"},
+        "pageNumber": {"type":"number","description":"Page number reference"},
+        "kind": {
+          "type": "string",
+          "description": "Note kind. For list, filters returned notes by kind (e.g., summary only). For create, sets the note kind (e.g., note, summary, organized)."
+        },
+        "notes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["paperId","title"],
+            "properties": {
+              "paperId": {"type":"string"},
+              "title": {"type":"string"},
+              "content": {"type":"string"},
+              "pageNumber": {"type":"number"},
+              "kind": {"type":"string"}
+            }
+          },
+          "description": "Array of notes to create (batch)"
+        },
+        "noteId": {"type":"string","description":"Note ID (single operation)"},
+        "noteIds": {"type":"array","items":{"type":"string"},"description":"Note IDs (batch operation)"}
+      }
+    }
+  }
+]

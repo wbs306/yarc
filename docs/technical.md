@@ -173,7 +173,15 @@ GET    /api/settings/models
 GET    /api/pi/models
 ```
 
-其余 `/api/*` 默认经过认证中间件。
+其余 `/api/*` 默认经过认证中间件。`POST /api/integrations/antigravity` 例外：要求专用连接令牌，不接受网页登录凭据，未配置令牌时关闭。
+
+### Antigravity 文献插件
+
+[本地 Antigravity 插件](../integrations/antigravity/yarc/README.md)通过 stdio MCP 暴露 `yarc_search_papers`、`yarc_papers`、`yarc_categories` 和 `yarc_notes`，与内置聊天共用参数定义和执行逻辑，不暴露 `yarc_system`。配置专用连接令牌后，四个工具的读写动作默认可用，无需第二个令牌。外部查询和 PDF 下载默认开启，可在服务端显式关闭；MCP 预览返回 Markdown 而非服务端路径，远程导入接受公开 HTTPS 或调用方提供的 PDF 字节，不读取服务端文件路径。侧栏显式选择来源，可把文献附到会话；`abstractLookup` 用于后续取摘要，外部编号不作为本地论文 ID 使用。
+
+插件的 `skills/` 随包分发 `np-hard-definition`、`paper-summary` 和 `idea-propose`，包含论文标签分类与必读清单。Antigravity 直接发现这些 Skill；需要读写文献时，Skill 使用同一 MCP 连接。插件不读取或自动注入 `ANTIGRAVITY.md`，需要时由用户手动提供。
+
+回答引用标签默认位于侧栏首位。插件无需发消息即可直接读取选中的 Antigravity 本地会话日志，按最终回复分组提取 `paper://` 引用并分页展示。`Stop` Hook 登记最近活跃的会话作为来源，宿主会话 ID、侧栏选择或显式输入会话 ID 都可用于定位；读取历史不会扫描其他会话日志。面板点击论文时，`yarc_resolve_reference` 只返回详情或候选；有 PDF 时服务端签发短期阅读凭据。只有用户点击「阅读 PDF」调用 `yarc_open_pdf`，才向一个已登录 YARC 窗口发送定向 SSE，复用本地或外部临时阅读器。这两个侧栏阅读动作不接受任意下载 URL、不写入库、不上传整份对话，也不拦截 Antigravity 正文链接。
 
 ### 文献管理
 
@@ -424,6 +432,8 @@ pnpm db:generate
 | `SEMANTIC_SCHOLAR_API_KEY` | Semantic Scholar API Key | 空 |
 | `PI_CLI_COMMAND` | Pi CLI 命令 | `pi` |
 | `PI_CHAT_TOOLS` | Pi 聊天可用工具 | `all` |
+| `ANTIGRAVITY_YARC_TOKEN` | Antigravity 专用连接令牌；至少 32 字符，可读写文献、分类和笔记 | 空（关闭端点） |
+| `ANTIGRAVITY_ALLOW_EXTERNAL_SEARCH` | 外部查询、公开 PDF 预览与下载、导入时的外部元数据补全；仅在需要禁止联网时设为 `false` | `true` |
 | `PI_CHAT_TIMEOUT_MS` | Pi 聊天超时 | `120000` |
 | `PI_RUNTIME_IDLE_TTL_MS` | 空闲 Runtime Worker 回收时间 | `900000` |
 | `PI_RUNTIME_MAX_ACTIVE` | 最大活动 Runtime Worker 数 | `12` |

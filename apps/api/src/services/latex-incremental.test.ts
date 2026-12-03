@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import test from 'node:test'
 import { config } from '../lib/config.js'
+import { ANTIGRAVITY_TEMPORARY_PDF_DIR } from '../lib/data-sync-policy.js'
 import { LatexService, type LatexWorkspaceCompileOptions } from './latex.service.js'
 
 // Exercise queueing, snapshots, cache selection, publishing and retry without
@@ -17,6 +18,7 @@ const image = readFileSync(new URL('./image-id', import.meta.url), 'utf8')
 if (args[0] === 'image') { console.log(image); process.exit(0) }
 if (args[0] !== 'run' || !args.includes('--read-only') || args[args.indexOf('--network') + 1] !== 'none') process.exit(4)
 const source = args.find(x => x.endsWith(':/workspace:ro')).slice(0, -':/workspace:ro'.length)
+if (existsSync(join(source, ${JSON.stringify(ANTIGRAVITY_TEMPORARY_PDF_DIR)}))) process.exit(8)
 const out = args.find(x => x.endsWith(':/output:rw')).slice(0, -':/output:rw'.length)
 const entry = args.at(-1).slice('/workspace/'.length)
 const stem = basename(entry, '.tex')
@@ -57,11 +59,14 @@ test('LaTeX incrementally builds only compatible snapshots and retries stale aux
   const tag = 'texlive-fixture:latest'
   await writeFile(command, fakeDocker, { mode: 0o700 })
   await writeFile(imageFile, image)
-  await mkdir(sourceRoot, { recursive: true })
+  const previewCache = join(sourceRoot, ANTIGRAVITY_TEMPORARY_PDF_DIR, 'fixture')
+  await mkdir(previewCache, { recursive: true })
+  await writeFile(join(previewCache, 'content.md'), 'MCP preview is not document input')
   await mkdir(otherRoot)
   await writeFile(join(sourceRoot, 'chapter.tex'), 'chapter A')
   await writeFile(join(otherRoot, 'chapter.tex'), 'chapter B')
   const settings = {
+    dataDir: sourceRoot,
     latexEnabled: true, latexCleanupEnabled: false, latexIncrementalEnabled: true,
     latexDockerCommand: command, latexDockerImage: tag, latexOutputDir: outputRoot,
     latexMaxConcurrent: 1, latexBuildTimeoutMs: 3000,

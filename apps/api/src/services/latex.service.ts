@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
 import { atomicWriteFile } from '../lib/atomic-file.js'
 import { config } from '../lib/config.js'
+import { ANTIGRAVITY_TEMPORARY_PDF_DIR } from '../lib/data-sync-policy.js'
 import { AppError } from '../lib/errors.js'
 import { resolveProjectRoot } from '../lib/project-path.js'
 import { fileService } from './file.service.js'
@@ -519,7 +520,7 @@ export class LatexService {
       // The default artifact directory lives under DATA_DIR. If the selected
       // entry is directly under DATA_DIR, exclude the newly-created job from
       // its own recursive source snapshot.
-      const excludedPaths = [resolve(config.latexOutputDir)]
+      const excludedPaths = [resolve(config.latexOutputDir), resolve(config.dataDir, ANTIGRAVITY_TEMPORARY_PDF_DIR)]
       if (!options.projectId) excludedPaths.push(resolve(config.projectsDir), resolve(config.projectHistoryDir))
       job.sourceLayout = await this.copySourceDirectory(sourceRoot, job.sourceDir, excludedPaths, !!options.projectId)
       if (!(await fileExists(join(job.sourceDir, entryName)))) {

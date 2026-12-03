@@ -1,5 +1,7 @@
 import { basename } from 'node:path'
 
+export const ANTIGRAVITY_TEMPORARY_PDF_DIR = 'antigravity-temporary-pdfs'
+
 const IGNORED_SEGMENT_NAMES = new Set([
   'node_modules',
   '.git',
@@ -15,6 +17,7 @@ const IGNORED_SEGMENT_NAMES = new Set([
 const IGNORED_GENERATED_PREFIXES = [
   '.latex-builds',
   '.project-history',
+  ANTIGRAVITY_TEMPORARY_PDF_DIR,
   '.yarc/latex-builds',
   'generated/latex',
 ] as const

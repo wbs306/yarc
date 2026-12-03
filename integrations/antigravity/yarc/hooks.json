@@ -1,0 +1,8 @@
+{
+  "yarc-citations": {
+    "enabled": true,
+    "Stop": [
+      { "type": "command", "command": "node ./scripts/citation-stop-hook.mjs", "timeout": 5 }
+    ]
+  }
+}

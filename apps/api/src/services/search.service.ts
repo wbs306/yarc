@@ -418,7 +418,7 @@ export class SearchService {
     }
   }
 
-  private async resolvePaperReference(reference: PaperReferenceInput): Promise<PaperReferenceResolution> {
+  private async resolvePaperReference(reference: PaperReferenceInput, localOnly: boolean): Promise<PaperReferenceResolution> {
     const original = { ...reference }
     try {
       const localCandidates = await this.findLocalReferenceCandidates(reference)
@@ -457,6 +457,12 @@ export class SearchService {
           candidates: rankedLocal.slice(0, 8).map(item => item.paper),
           original,
         }
+      }
+
+      if (localOnly || reference.localPaperId) {
+        return rankedLocal.length
+          ? { key: reference.key, status: 'ambiguous', matchedBy: 'title', confidence: 'medium', candidates: rankedLocal.map(item => item.paper), original }
+          : { key: reference.key, status: 'not_found', candidates: [], original }
       }
 
       const doi = normalizeDoi(reference.doi)
@@ -560,13 +566,13 @@ export class SearchService {
     }
   }
 
-  async resolvePaperReferences(references: PaperReferenceInput[]): Promise<PaperReferenceResolution[]> {
+  async resolvePaperReferences(references: PaperReferenceInput[], { localOnly = false } = {}): Promise<PaperReferenceResolution[]> {
     const results = new Array<PaperReferenceResolution>(references.length)
     let cursor = 0
     const worker = async () => {
       while (cursor < references.length) {
         const index = cursor++
-        results[index] = await this.resolvePaperReference(references[index])
+        results[index] = await this.resolvePaperReference(references[index], localOnly)
       }
     }
     await Promise.all(Array.from({ length: Math.min(3, references.length) }, () => worker()))
@@ -715,7 +721,11 @@ export class SearchService {
       .sort((a, b) => Number(b.similarity || 0) - Number(a.similarity || 0))
       .slice(offset, offset + limit)
 
-    return { papers, total: merged.size, page: Math.floor(offset / limit) + 1, limit }
+    // Each branch fetches only the current merge window. Keep any larger
+    // reported match count (keyword search counts beyond that window) so the
+    // paper picker can offer the next page.
+    const total = Math.max(merged.size, ...responses.map(response => response.total))
+    return { papers, total, page: Math.floor(offset / limit) + 1, limit }
   }
 
   // ── Local Keyword Search (Prisma) ──────────────────────────────────────
@@ -725,7 +735,8 @@ export class SearchService {
     field = 'all',
     limit = 20,
     offset = 0,
-    paperId?: string
+    paperId?: string,
+    options?: { includeSnippets?: boolean }
   ): Promise<SearchResponse> {
     const pattern = `%${query}%`
     const compactPattern = `%${query.replace(/\s+/g, '')}%`
@@ -803,18 +814,18 @@ export class SearchService {
       ...values
     )
     const total = papers[0]?.__total || 0
-    const snippets = await this.getLocalPaperSnippets(papers.map((p) => p.id), pattern)
+    const snippets = options?.includeSnippets === false ? undefined : await this.getLocalPaperSnippets(papers.map((p) => p.id), pattern)
     const normalizedQuery = normalizeForSearch(query)
 
     return {
       papers: papers.map((p) => {
-        const snippet = snippets.get(p.id)
+        const snippet = snippets?.get(p.id)
         const titleMatches = normalizeForSearch(p.title).includes(normalizedQuery)
         return {
           id: p.id,
           paperId: p.id,
           title: p.title,
-          abstract: cleanSnippetForDisplay(p.abstract || snippet?.content || '', 700) || null,
+          abstract: options?.includeSnippets === false ? p.abstract || null : cleanSnippetForDisplay(p.abstract || snippet?.content || '', 700) || null,
           authors: p.authors,
           year: p.year,
           url: p.url,

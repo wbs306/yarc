@@ -1,0 +1,203 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>YARC 文献</title>
+<script src="/preload.js"></script>
+<style>
+  :root {
+    color-scheme: light dark;
+    --yarc-canvas: light-dark(#f6f7fb, #151822);
+    --yarc-surface: light-dark(#fff, #1d2230);
+    --yarc-raised: light-dark(#f9faff, #252b3c);
+    --yarc-fg: light-dark(#20283c, #edf0fb);
+    --yarc-muted: light-dark(#535f77, #aeb8d1);
+    --yarc-line: light-dark(#dde2ee, #364057);
+    --yarc-accent: light-dark(#3d45a8, #b6c2ff);
+    --yarc-accent-wash: light-dark(#eef0ff, #2c365d);
+    --yarc-primary: light-dark(#414abc, #aebaff);
+    --yarc-primary-fg: light-dark(#fff, #192046);
+    --yarc-success: light-dark(#146b58, #8bd8be);
+    --yarc-success-wash: light-dark(#e6f6ee, #223e39);
+    --yarc-danger: light-dark(#a22545, #ffadb8);
+    --yarc-danger-wash: light-dark(#fff0f3, #442934);
+    --yarc-shadow: 0 2px 8px light-dark(#2936540a, #0003);
+    font: 14px/1.55 var(--font-family, system-ui, sans-serif); color: var(--yarc-fg); background: var(--yarc-canvas);
+  }
+  :root[data-theme=light] { color-scheme: light; }
+  :root[data-theme=dark] { color-scheme: dark; }
+  *, *::before, *::after { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; overflow-wrap: anywhere; }
+  .workbench { max-width: 760px; margin-inline: auto; padding: clamp(10px, 3.1vw, 22px); display: grid; gap: 12px; }
+  .masthead { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 12px; padding: 4px 0 2px; }
+  .brand-mark { width: 40px; height: 40px; flex: none; display: grid; place-items: center; border-radius: 13px; color: var(--yarc-accent); background: var(--yarc-accent-wash); }
+  .brand-copy { flex: 1; min-width: 85px; }
+  .eyebrow { margin: 0; color: var(--yarc-accent); font-size: .69rem; font-weight: 750; letter-spacing: .14em; }
+  h1, h2, h3, p { margin: 0; }
+  h1 { font-size: 1.35rem; font-weight: 750; letter-spacing: -.02em; line-height: 1.25; }
+  h2 { font-size: 1rem; font-weight: 720; }
+  h3 { font-size: 1.03rem; line-height: 1.4; }
+  small, .hint { color: var(--yarc-muted); font-size: .8rem; }
+  .stack { display: grid; gap: 12px; }
+  .card { min-width: 0; padding: 13px; background: var(--yarc-surface); border: 1px solid var(--yarc-line); border-radius: 14px; box-shadow: var(--yarc-shadow); }
+  .card-title { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 10px; }
+  .tabs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 4px; padding: 4px; background: var(--yarc-raised); border: 1px solid var(--yarc-line); border-radius: 13px; }
+  button, input, textarea, select { font: inherit; }
+  button { color: var(--yarc-fg); background: var(--yarc-surface); border: 1px solid var(--yarc-line); border-radius: 9px; padding: 7px 11px; min-height: 34px; font-size: .83rem; font-weight: 650; cursor: pointer; transition: background-color .15s, border-color .15s; }
+  button:not(:disabled):hover { border-color: var(--yarc-accent); background: var(--yarc-accent-wash); }
+  button:disabled { opacity: .56; cursor: default; }
+  :focus-visible { outline: 2px solid var(--yarc-accent); outline-offset: 2px; }
+  .tab { display: flex; justify-content: center; align-items: center; gap: 6px; background: transparent; border-color: transparent; text-align: center; color: var(--yarc-muted); }
+  .tab[aria-selected=true] { color: var(--yarc-accent); background: var(--yarc-surface); border-color: var(--yarc-line); box-shadow: var(--yarc-shadow); }
+  .badge { display: inline-flex; align-items: center; gap: 5px; flex: none; border-radius: 999px; background: var(--yarc-raised); color: var(--yarc-muted); padding: 2px 7px; font-size: .72rem; line-height: 1.5; font-weight: 680; font-variant-numeric: tabular-nums; }
+  .badge[data-state=success] { color: var(--yarc-success); background: var(--yarc-success-wash); }
+  .badge[data-state=error] { color: var(--yarc-danger); background: var(--yarc-danger-wash); }
+  .badge[data-state=waiting], .tab[aria-selected=true] .badge { color: var(--yarc-accent); background: var(--yarc-accent-wash); }
+  .connection::before { content: ''; width: 6px; height: 6px; background: currentColor; border-radius: 100%; }
+  .toolbar { display: flex; gap: 7px; flex-wrap: wrap; align-items: center; }
+  .primary { background: var(--yarc-primary); border-color: var(--yarc-primary); color: var(--yarc-primary-fg); }
+  .primary:not(:disabled):hover { background: color-mix(in srgb, var(--yarc-primary) 90%, var(--yarc-fg)); border-color: var(--yarc-primary); }
+  .subtle { color: var(--yarc-muted); background: transparent; }
+  .search-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+  label { font-size: .83rem; }
+  .field { display: grid; gap: 4px; color: var(--yarc-muted); min-width: 0; }
+  .source-field { grid-column: 1 / -1; }
+  input:not([type=checkbox]), select, textarea { width: 100%; min-width: 0; border: 1px solid var(--yarc-line); border-radius: 9px; padding: 7px 9px; background: var(--yarc-raised); color: var(--yarc-fg); }
+  input::placeholder, textarea::placeholder { color: var(--yarc-muted); opacity: 1; }
+  input[type=checkbox] { width: 15px; height: 15px; margin: 2px 0; accent-color: var(--yarc-accent); }
+  textarea { min-height: 5.5em; resize: vertical; }
+  .hint { margin-block: 8px 0; }
+  .note { margin-top: 9px; padding: 7px 9px; border-radius: 8px; background: var(--yarc-raised); color: var(--yarc-muted); font-size: .8rem; }
+  .note[data-state=busy] { background: var(--yarc-accent-wash); color: var(--yarc-accent); }
+  .note[data-state=error] { background: var(--yarc-danger-wash); color: var(--yarc-danger); }
+  .note[data-state=success] { background: var(--yarc-success-wash); color: var(--yarc-success); }
+  .note:empty, .paper-list:empty, #citation-details:empty { display: none; }
+  .paper-list { display: grid; gap: 6px; padding: 0; margin: 9px 0 0; list-style: none; }
+  .paper-list > li { min-width: 0; border: 1px solid var(--yarc-line); border-radius: 10px; background: var(--yarc-raised); }
+  .result-card:has(input:checked) { background: var(--yarc-accent-wash); border-color: var(--yarc-accent); }
+  .result-label { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 9px; align-items: start; padding: 9px; cursor: pointer; }
+  .paper-copy { display: grid; gap: 3px; min-width: 0; }
+  .paper-name { color: var(--yarc-fg); font-size: .84rem; font-weight: 690; }
+  .paper-meta { color: var(--yarc-muted); font-size: .75rem; }
+  .selected-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 8px; }
+  .selected-row button { margin-inline-start: auto; flex: none; min-height: 29px; padding: 4px 7px; }
+  .send-prompt-field { margin-top: 10px; }
+  .pager, .actions { margin-top: 9px; }
+  .pager { justify-content: end; }
+  .pager:not(:has(button:enabled)) { display: none; }
+  .citation-session, .history-lookup, #more-replies { margin-top: 8px; }
+  .history-lookup form { margin: 0 8px 8px; }
+  #history-back { margin: 0 8px 8px; }
+  .reply-group { padding: 8px; }
+  .reply-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .reply-group > .paper-list { margin-top: 6px; }
+  .citation-link { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 8px; width: 100%; padding: 8px 9px; border-color: transparent; text-align: left; background: transparent; }
+  .citation-link::after { content: '›'; grid-column: 2; grid-row: 1 / span 2; color: var(--yarc-accent); font-size: 1.15rem; }
+  .citation-link small { grid-column: 1; font-size: .71rem; font-weight: 450; }
+  #citation-details { display: grid; gap: 7px; margin-top: 10px; }
+  .paper-detail { display: grid; gap: 8px; padding: 11px; border-radius: 10px; background: var(--yarc-raised); border: 1px solid var(--yarc-line); border-inline-start: 3px solid var(--yarc-accent); }
+  .paper-detail .badge, .paper-detail button { justify-self: start; }
+  .candidate { text-align: left; }
+  .abstract-label { color: var(--yarc-accent); font-size: .73rem; font-weight: 700; margin-top: 2px; }
+  .abstract { font-size: .85rem; white-space: pre-wrap; }
+  details { background: var(--yarc-surface); border: 1px solid var(--yarc-line); border-radius: 11px; color: var(--yarc-muted); }
+  summary { padding: 9px 12px; font-size: .82rem; font-weight: 650; cursor: pointer; }
+  .manual-body, .config-body { display: grid; gap: 8px; margin: 0 11px 11px; }
+  .manual-body button { justify-self: start; }
+  .config-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; list-style: none; }
+  .config-summary::-webkit-details-marker { display: none; }
+  .config-form { display: grid; gap: 8px; }
+  @media (prefers-reduced-motion: reduce) { button { transition: none; } }
+</style>
+</head>
+<body>
+<main class="workbench">
+  <header class="masthead">
+    <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="23" height="23" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 6.5C9.5 4.8 6.8 4.3 3.5 5.2v13.1c3.3-.9 6-.4 8.5 1.3 2.5-1.7 5.2-2.2 8.5-1.3V5.2c-3.3-.9-6-.4-8.5 1.3Z"/><path d="M12 6.5v13.1m-5.6-10 2.5.1m6.2 0 2.5-.1"/></svg></span>
+    <div class="brand-copy"><p class="eyebrow">RESEARCH LIBRARY</p><h1>YARC 文献</h1></div>
+    <span id="connection" class="badge connection" role="status" data-state="success">面板就绪</span>
+  </header>
+  <div class="tabs" role="tablist" aria-label="文献工作台">
+    <button id="tab-citations" class="tab" role="tab" type="button" aria-controls="cited-panel" aria-selected="true">回答引用 <span id="tab-citation-count" class="badge" hidden>0</span></button>
+    <button id="tab-search" class="tab" role="tab" type="button" aria-controls="library-panel" aria-selected="false" tabindex="-1">文献检索 <span id="tab-selected-count" class="badge" hidden>0</span></button>
+  </div>
+  <section id="cited-panel" class="stack" role="tabpanel" aria-labelledby="tab-citations" tabindex="0">
+    <div class="card">
+      <div class="card-title"><h2>对话历史</h2><span id="sync-badge" class="badge" data-state="waiting">等待读取</span></div>
+      <p id="sync-status" role="status" class="note">自动跟随当前对话，读取已有回答中的论文引用，不会发送消息。</p>
+      <label id="citation-session-field" class="field citation-session" hidden><span>引用来源</span><select id="citation-session"></select></label>
+      <details class="history-lookup">
+        <summary>按会话 ID 读取旧对话</summary>
+        <form id="history-lookup" class="search-form">
+          <label class="field"><span>Antigravity 会话 ID</span><input id="history-id" maxlength="36" placeholder="输入 UUID" required></label>
+          <button type="submit">读取</button>
+        </form>
+        <button type="button" id="history-back" hidden>返回当前对话</button>
+      </details>
+    </div>
+    <div class="card">
+      <div class="card-title"><h2>回答引用</h2></div>
+      <p id="citation-status" role="status" class="note">按最终回复分组，较新的回复在前。</p>
+      <ol id="citations" class="paper-list" aria-label="各条回复的引用"></ol>
+      <button type="button" id="more-replies" hidden>加载更早的回复</button>
+      <p id="open-status" role="status" class="note"></p>
+      <div id="citation-details" aria-label="引用论文详情"></div>
+    </div>
+    <details>
+      <summary>手动提取引用</summary>
+      <div class="manual-body">
+        <label for="answer" class="hint">粘贴最终回答的 Markdown，保留论文链接。</label>
+        <textarea id="answer" maxlength="120000" placeholder="在这里粘贴回答…"></textarea>
+        <button id="extract" type="button">提取引用</button>
+      </div>
+    </details>
+  </section>
+  <section id="library-panel" class="stack" role="tabpanel" aria-labelledby="tab-search" tabindex="0" hidden>
+    <div class="card">
+      <div class="card-title"><h2>检索论文</h2></div>
+      <form id="search" class="search-form">
+        <label class="field source-field"><span>检索来源</span><select id="source" aria-describedby="search-hint">
+          <option value="local">YARC 本地库</option>
+          <option value="ieee">IEEE Xplore</option>
+          <option value="semantic_scholar">Semantic Scholar</option>
+        </select></label>
+        <label class="field"><span>搜索关键词</span><input id="query" type="search" maxlength="300" placeholder="标题、作者或关键词"></label>
+        <button id="submit" class="primary">搜索</button>
+      </form>
+      <p id="search-hint" class="hint">本地库可留空浏览；外部搜索会将关键词发送给所选平台。</p>
+      <p id="status" role="status" class="note">输入关键词搜索，或留空浏览文献库。</p>
+      <ul id="results" class="paper-list" aria-label="搜索结果"></ul>
+      <div class="toolbar pager" aria-label="搜索结果分页"><button id="previous" type="button" class="subtle" disabled>上一页</button><button id="next" type="button" class="subtle" disabled>下一页</button></div>
+    </div>
+    <div class="card">
+      <div class="card-title"><h2>已选论文</h2><span id="selected-count" class="badge">0 / 8</span></div>
+      <p id="selection-empty" class="hint">勾选搜索结果，即可直接发送到当前对话。</p>
+      <ul id="selected" class="paper-list" aria-label="已选论文"></ul>
+      <label class="field send-prompt-field"><span>附加提问（可选）</span><textarea id="send-prompt" maxlength="8000" placeholder="可选：输入想针对所选论文提出的问题（留空则直接发送论文参考信息）"></textarea></label>
+      <div class="toolbar actions">
+        <button id="send-papers" type="button" class="primary" disabled>发送到当前对话</button>
+        <button id="clear" type="button" class="subtle" disabled>清空选择</button>
+      </div>
+      <p id="send-status" role="status" class="note">会将所选论文信息与摘要直接发送到当前对话。</p>
+    </div>
+  </section>
+  <details id="config-details" class="config-card">
+    <summary class="config-summary"><span>YARC 连接设置</span><span id="config-badge" class="badge">检查中</span></summary>
+    <div class="config-body">
+      <form id="config-form" class="config-form">
+        <label class="field"><span>YARC 地址</span><input id="config-origin" type="url" placeholder="http://127.0.0.1:3000" required></label>
+        <label class="field"><span>YARC 连接令牌</span><input id="config-token" type="password" autocomplete="off" placeholder="输入服务端 ANTIGRAVITY_YARC_TOKEN（至少 32 字符）"></label>
+        <div class="toolbar">
+          <button id="config-save" type="submit" class="primary">保存设置</button>
+          <button id="config-clear-token" type="button" class="subtle" hidden>清除已保存令牌</button>
+        </div>
+      </form>
+      <p id="config-status" role="status" class="note">配置好 YARC MCP 服务并启动后会自动同步地址与令牌；如需单独覆盖或独立打开，也可在此保存（0600 权限）；本地「回答引用」无需令牌即可读取。</p>
+    </div>
+  </details>
+</main>
+<script defer src="./app.js"></script>
+</body>
+</html>

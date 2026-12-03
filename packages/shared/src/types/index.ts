@@ -532,6 +532,22 @@ export interface PaperReferenceInput {
   rawText?: string
 }
 
+export type AntigravityPaperReferenceEvent = { type: 'antigravity-paper-reference' } & (
+  { kind: 'local'; paperId: string }
+  | { kind: 'external'; paper: Pick<SearchPaper, 'title' | 'authors' | 'year' | 'abstract' | 'doi' | 'arxivId' | 'journal' | 'venue'> & { pdfUrl: string } }
+)
+
+export interface AntigravityPaperDetails {
+  title: string
+  authors: string[]
+  year: number | null
+  source: PaperSource
+  abstract: string | null
+  doi: string | null
+  venue: string | null
+  pdfTicket: string | null
+}
+
 export type PaperReferenceMatchType = 'local' | 'doi' | 'arxiv' | 'semantic_scholar' | 'ieee' | 'title'
 export type PaperReferenceConfidence = 'exact' | 'high' | 'medium'
 

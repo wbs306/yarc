@@ -4,7 +4,8 @@ import type { PaperReferenceInput, PaperReferenceResolution, SearchPaper } from 
 import { useApi } from '@/composables/useApi'
 import { usePaperStore } from '@/stores/paper'
 
-const cacheKey = (reference: PaperReferenceInput) => JSON.stringify({
+const cacheKey = (reference: PaperReferenceInput, localOnly = false) => JSON.stringify({
+  localOnly,
   localPaperId: reference.localPaperId || '',
   doi: reference.doi?.toLowerCase() || '',
   arxivId: reference.arxivId?.toLowerCase() || '',
@@ -26,35 +27,43 @@ export const usePaperReferenceStore = defineStore('paper-reference', () => {
   const anchorRect = ref<{ top: number; right: number; bottom: number; left: number; width: number; height: number } | null>(null)
   const anchorElement = shallowRef<HTMLElement | null>(null)
   const cache = new Map<string, PaperReferenceResolution>()
+  let generation = 0
+  let currentLocalOnly = false
 
   const resolve = async (
     input: PaperReferenceInput,
     force = false,
     anchor?: { top: number; right: number; bottom: number; left: number; width: number; height: number },
-    element?: HTMLElement
+    element?: HTMLElement,
+    localOnly = false
   ) => {
+    const id = ++generation
+    currentLocalOnly = localOnly
     reference.value = input
-    if (anchor) anchorRect.value = anchor
-    if (element) anchorElement.value = element
+    anchorRect.value = anchor ?? null
+    anchorElement.value = element ?? null
     open.value = true
     error.value = ''
-    const key = cacheKey(input)
+    const key = cacheKey(input, localOnly)
     const cached = !force ? cache.get(key) : null
     if (cached) {
       resolution.value = cached
+      loading.value = false
       return cached
     }
 
     loading.value = true
     resolution.value = null
     try {
-      const response = await api.resolvePaperReferences([{ ...input, key }])
+      const response = await api.resolvePaperReferences([{ ...input, key }], localOnly)
+      if (id !== generation) return null
       const result = response.results?.[0]
       if (!result) throw new Error('没有返回论文解析结果')
       resolution.value = result
-      cache.set(key, result)
+      if (result.status !== 'error') cache.set(key, result)
       return result
     } catch (err) {
+      if (id !== generation) return null
       error.value = (err as Error).message || '论文引用解析失败'
       resolution.value = {
         status: 'error',
@@ -64,7 +73,7 @@ export const usePaperReferenceStore = defineStore('paper-reference', () => {
       }
       return resolution.value
     } finally {
-      loading.value = false
+      if (id === generation) loading.value = false
     }
   }
 
@@ -80,7 +89,7 @@ export const usePaperReferenceStore = defineStore('paper-reference', () => {
       original: reference.value,
     }
     resolution.value = result
-    cache.set(cacheKey(reference.value), result)
+    cache.set(cacheKey(reference.value, currentLocalOnly), result)
   }
 
   const saveToLibrary = async () => {
@@ -153,12 +162,15 @@ export const usePaperReferenceStore = defineStore('paper-reference', () => {
     }
   }
 
-  const retry = () => reference.value ? resolve(reference.value, true) : Promise.resolve(null)
+  const retry = () => reference.value ? resolve(reference.value, true, undefined, undefined, currentLocalOnly) : Promise.resolve(null)
   const updateAnchorRect = (rect: { top: number; right: number; bottom: number; left: number; width: number; height: number }) => {
     anchorRect.value = rect
   }
   const close = () => {
+    generation++
     open.value = false
+    loading.value = false
+    anchorRect.value = null
     anchorElement.value = null
   }
 

@@ -134,7 +134,7 @@ search.get('/', async (c) => {
 
 // POST /api/search/resolve — resolve Markdown paper references against local and external sources
 search.post('/resolve', async (c) => {
-  const body = await c.req.json().catch(() => null) as { references?: PaperReferenceInput[] } | null
+  const body = await c.req.json().catch(() => null) as { references?: PaperReferenceInput[]; localOnly?: boolean } | null
   const references = body?.references
   if (!Array.isArray(references) || references.length === 0) {
     return c.json({ error: { code: 'INVALID_REFERENCES', message: 'references must be a non-empty array' } }, 400)
@@ -157,7 +157,7 @@ search.post('/resolve', async (c) => {
     rawText: typeof reference.rawText === 'string' ? reference.rawText.slice(0, 2000) : undefined,
   }))
 
-  const results = await searchService.resolvePaperReferences(normalized)
+  const results = await searchService.resolvePaperReferences(normalized, { localOnly: body?.localOnly === true })
   return c.json({ results })
 })
 

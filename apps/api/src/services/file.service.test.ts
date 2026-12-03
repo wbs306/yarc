@@ -1,10 +1,11 @@
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import type { FileNode } from '@yarc/shared'
 import { config } from '../lib/config.js'
+import { ANTIGRAVITY_TEMPORARY_PDF_DIR, isDefaultIgnoredDataPath } from '../lib/data-sync-policy.js'
 import { assertGlobalFilesPathSafe } from '../lib/global-files-path.js'
 import { FileService } from './file.service.js'
 
@@ -70,6 +71,27 @@ describe('FileService adaptive file tree', () => {
     await assert.rejects(assertGlobalFilesPathSafe(testRoot, join(output, 'record.json')), { code: 'PROTECTED_PATH' })
     await assert.rejects(service.createFile('compile-cache/latex/result.tex'), { code: 'FORBIDDEN' })
     await assert.rejects(service.renamePath('compile-cache', 'other'), { code: 'PROTECTED_PATH' })
+  })
+
+  it('keeps MCP preview files private without blocking the regular temporary reader content', async t => {
+    const previous = config.dataDir
+    t.after(() => { config.dataDir = previous })
+    config.dataDir = join(testRoot, 'preview-workspace')
+    const mcp = join(ANTIGRAVITY_TEMPORARY_PDF_DIR, 'fixture/content.md')
+    const reader = 'temporary-pdfs/fixture/content.md'
+    for (const [path, content] of [[mcp, 'MCP preview'], [reader, 'reader preview']]) {
+      await mkdir(join(config.dataDir, dirname(path)), { recursive: true })
+      await writeFile(join(config.dataDir, path), content)
+    }
+    // FILES_DIR may be an ancestor of DATA_DIR; exclude the actual cache root.
+    const service = new FileService({ rootDir: testRoot })
+    const tree = await service.getFileTree('preview-workspace')
+    assert.ok(!tree.some(node => node.path.includes(ANTIGRAVITY_TEMPORARY_PDF_DIR)))
+    assert.ok(!(await service.getFileIndex()).some(path => path.includes(ANTIGRAVITY_TEMPORARY_PDF_DIR)))
+    assert.equal(isDefaultIgnoredDataPath(mcp), true)
+    await assert.rejects(service.getFileContent(`preview-workspace/${mcp}`), { code: 'FORBIDDEN' })
+    await assert.rejects(service.renamePath('preview-workspace', 'elsewhere'), { code: 'PROTECTED_PATH' })
+    assert.equal((await service.getFileContent(`preview-workspace/${reader}`)).content, 'reader preview')
   })
 
   it('indexes nested files while excluding generated dependency and virtualenv folders', async () => {

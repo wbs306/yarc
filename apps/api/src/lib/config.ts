@@ -42,6 +42,8 @@ export const config = {
   piChatTimeoutMs: parseInt(process.env.PI_CHAT_TIMEOUT_MS || '120000'),
   summaryTimeoutMs: parseInt(process.env.SUMMARY_TIMEOUT_MS || '300000'),
   piChatTools: process.env.PI_CHAT_TOOLS || 'all',
+  antigravityToken: process.env.ANTIGRAVITY_YARC_TOKEN || '',
+  antigravityAllowExternal: (process.env.ANTIGRAVITY_ALLOW_EXTERNAL_SEARCH?.trim().toLowerCase() || 'true') === 'true',
   piRuntimeIdleTtlMs: parseInt(process.env.PI_RUNTIME_IDLE_TTL_MS || '900000'),
   piRuntimeMaxActive: parseInt(process.env.PI_RUNTIME_MAX_ACTIVE || '12'),
   piRuntimeStartTimeoutMs: parseInt(process.env.PI_RUNTIME_START_TIMEOUT_MS || '30000'),

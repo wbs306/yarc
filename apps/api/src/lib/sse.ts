@@ -7,14 +7,14 @@
 type Client = {
   id: string
   controller: ReadableStreamDefaultController
-  alive: boolean
+  acceptsPaperReferences: boolean
 }
 
-class SSEHub {
+export class SSEHub {
   private clients = new Map<string, Client>()
 
-  add(id: string, controller: ReadableStreamDefaultController): () => void {
-    const client: Client = { id, controller, alive: true }
+  add(id: string, controller: ReadableStreamDefaultController, acceptsPaperReferences = false): () => void {
+    const client: Client = { id, controller, acceptsPaperReferences }
     this.clients.set(id, client)
     // Send initial keepalive
     this.sendTo(client, { type: 'connected', clientId: id })
@@ -35,11 +35,20 @@ class SSEHub {
     }
   }
 
-  private sendTo(client: Client, data: unknown) {
+  sendToLatestPaperReader(event: { type: 'antigravity-paper-reference' }): boolean {
+    for (const client of Array.from(this.clients.values()).reverse()) {
+      if (client.acceptsPaperReferences && this.sendTo(client, event)) return true
+    }
+    return false
+  }
+
+  private sendTo(client: Client, data: unknown): boolean {
     try {
       client.controller.enqueue(`data: ${JSON.stringify(data)}\n\n`)
+      return true
     } catch {
       this.clients.delete(client.id)
+      return false
     }
   }
 

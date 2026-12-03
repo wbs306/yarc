@@ -41,6 +41,9 @@ import { errorHandler } from './lib/errors.js'
 import { disposeModelServiceManagers } from './lib/model-service-manager.js'
 
 import authRoutes from './routes/auth.js'
+import { antigravityPath, createAntigravityRoutes } from './routes/antigravity.js'
+import { createAntigravityLibraryExecutor } from './services/antigravity-papers.service.js'
+import { searchService } from './services/search.service.js'
 import papersRoutes from './routes/papers.js'
 import categoriesRoutes from './routes/categories.js'
 import notesRoutes from './routes/notes.js'
@@ -93,6 +96,8 @@ app.get('/api/health', (c) => c.json({ status: 'ok', version: '2.0.0' }))
 
 app.use('/api/*', async (c, next) => {
   const path = c.req.path
+  // This exact route enforces its own integration token.
+  if (path === antigravityPath && c.req.method === 'POST') return next()
   if (
     path === '/api/auth/login' ||
     path === '/api/auth/logout' ||
@@ -107,6 +112,13 @@ app.use('/api/*', async (c, next) => {
   return authMiddleware()(c, next)
 })
 
+app.route(antigravityPath, createAntigravityRoutes({
+  token: config.antigravityToken,
+  allowExternal: config.antigravityAllowExternal,
+  execute: createAntigravityLibraryExecutor(config.antigravityAllowExternal),
+  resolveReference: async (reference, localOnly) => (await searchService.resolvePaperReferences([reference], { localOnly }))[0],
+  openPdf: event => sseHub.sendToLatestPaperReader(event),
+}))
 app.route('/api/papers', papersRoutes)
 app.route('/api/categories', categoriesRoutes)
 app.route('/api/notes', notesRoutes)
@@ -232,18 +244,27 @@ app.route('/api/extensions', extensionsRoutes)
 app.route('/api/settings/wechat', wechatRoutes)
 app.get('/api/pi/models', async (c) => c.json(await piService.listModels(c.req.query('refresh') === '1')))
 
-app.get('/api/events', () => {
-  let clientId = crypto.randomUUID()
+app.get('/api/events', (c) => {
+  const clientId = crypto.randomUUID()
+  const acceptsPaperReferences = c.req.query('paperReader') === '1'
+  const signal = c.req.raw.signal
+  let cleanup: (() => void) | undefined
   const stream = new ReadableStream({
     start(controller) {
-      const remove = sseHub.add(clientId, controller)
+      const remove = sseHub.add(clientId, controller, acceptsPaperReferences)
       const timer = setInterval(() => {
-        try { controller.enqueue(': keepalive\n\n') } catch { clearInterval(timer) }
+        try { controller.enqueue(': keepalive\n\n') } catch { cleanup?.() }
       }, 30_000)
-      const origRemove = remove
-      const cleanup = () => { clearInterval(timer); origRemove() }
-      ;(controller as any)._cleanup = cleanup
+      const stop = () => {
+        clearInterval(timer)
+        remove()
+        signal.removeEventListener('abort', stop)
+      }
+      cleanup = stop
+      if (signal.aborted) stop()
+      else signal.addEventListener('abort', stop, { once: true })
     },
+    cancel() { cleanup?.() },
   })
   return new Response(stream, {
     headers: {

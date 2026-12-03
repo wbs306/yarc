@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import { config } from '../lib/config.js'
+import type { ANTIGRAVITY_TEMPORARY_PDF_DIR } from '../lib/data-sync-policy.js'
 import { mineruService } from './mineru.service.js'
 import { searchService } from './search.service.js'
 
@@ -53,6 +54,7 @@ type TemporaryPdfDependencies = {
   downloadPdf?: (url: string) => Promise<Buffer | null>
   parsePdfToDirectory?: (pdfPath: string, outputDir: string) => Promise<TemporaryPdfParseResult>
   dataDir?: string
+  storageDirectory?: typeof ANTIGRAVITY_TEMPORARY_PDF_DIR
   maxFileSize?: number
 }
 
@@ -63,12 +65,14 @@ export class TemporaryPdfService {
   private readonly downloadPdf: (url: string) => Promise<Buffer | null>
   private readonly parsePdfToDirectory: (pdfPath: string, outputDir: string) => Promise<TemporaryPdfParseResult>
   private readonly dataDir: string
+  private readonly storageDirectory: string
   private readonly maxFileSize: number
 
   constructor(dependencies: TemporaryPdfDependencies = {}) {
     this.downloadPdf = dependencies.downloadPdf || ((url) => searchService.downloadPdfOrThrow(url))
     this.parsePdfToDirectory = dependencies.parsePdfToDirectory || ((pdfPath, outputDir) => mineruService.parsePdfToDirectory(pdfPath, outputDir))
     this.dataDir = resolve(dependencies.dataDir || config.dataDir)
+    this.storageDirectory = dependencies.storageDirectory || TEMPORARY_PDF_DIR
     this.maxFileSize = dependencies.maxFileSize || config.maxFileSize
 
     const timer = setInterval(() => void this.cleanupIdleEntries(), 10 * 60 * 1000)
@@ -260,7 +264,7 @@ export class TemporaryPdfService {
   }
 
   private rootDir() {
-    return resolve(this.dataDir, TEMPORARY_PDF_DIR)
+    return resolve(this.dataDir, this.storageDirectory)
   }
 
   private async initialize() {

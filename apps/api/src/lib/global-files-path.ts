@@ -2,16 +2,19 @@ import { lstat } from 'node:fs/promises'
 import { relative, resolve, sep } from 'node:path'
 import { AppError } from './errors.js'
 import { config } from './config.js'
+import { ANTIGRAVITY_TEMPORARY_PDF_DIR } from './data-sync-policy.js'
 
 export const isProjectStoragePath = (path: string) => {
   const first = path.replace(/\\/g, '/').replace(/^\/+/, '').split('/')[0]
   return first === 'projects' || first === '.project-history'
 }
 
-export const isLatexBuildStoragePath = (fullPath: string) => {
-  const output = resolve(config.latexOutputDir)
-  return fullPath === output || fullPath.startsWith(`${output}${sep}`)
-}
+const artifactRoots = () => [resolve(config.latexOutputDir), resolve(config.dataDir, ANTIGRAVITY_TEMPORARY_PDF_DIR)]
+export const isGeneratedArtifactStoragePath = (fullPath: string) =>
+  artifactRoots().some(root => fullPath === root || fullPath.startsWith(`${root}${sep}`))
+
+export const containsGeneratedArtifactStorage = (fullPath: string) =>
+  artifactRoots().some(root => root.startsWith(`${fullPath}${sep}`))
 
 // Global Files never follows links, including links on an existing ancestor of
 // a new file. This keeps REST and global LiveFile out of internal storage.
@@ -24,7 +27,7 @@ export async function assertGlobalFilesPathSafe(rootDir: string, fullPath: strin
   }
   const rel = relative(root, target)
   const protectedRoots = [config.projectsDir, config.projectHistoryDir].map(path => resolve(path))
-  if (isProjectStoragePath(rel) || isLatexBuildStoragePath(target)
+  if (isProjectStoragePath(rel) || isGeneratedArtifactStoragePath(target)
     || protectedRoots.some(path => target === path || target.startsWith(`${path}${sep}`))) {
     throw new AppError('PROTECTED_PATH', 'This path is protected', 403)
   }

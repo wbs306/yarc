@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "library": {
+      "command": "node",
+      "args": ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"],
+      "env": {
+        "YARC_ORIGIN": "${YARC_ORIGIN}",
+        "ANTIGRAVITY_YARC_TOKEN": "${YARC_READ_TOKEN}"
+      },
+      "variables": [
+        { "name": "YARC_ORIGIN", "title": "YARC 地址", "description": "YARC Web 实例的地址，例如 http://127.0.0.1:3000" },
+        { "name": "YARC_READ_TOKEN", "title": "YARC 连接令牌", "description": "填写服务端 ANTIGRAVITY_YARC_TOKEN。此令牌可读取和修改文献、分类及笔记。" }
+      ]
+    }
+  }
+}
