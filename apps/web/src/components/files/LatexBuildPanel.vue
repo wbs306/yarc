@@ -18,10 +18,13 @@ const props = withDefaults(defineProps<{
   engine?: LatexEngine
   targetId?: string
   buildApi?: ReturnType<typeof createLatexBuildApi>
+  /** Upper bound for the PDF's automatic fit-width zoom (0 = none). */
+  pdfMaxAutoZoom?: number
 }>(), {
   autoStart: false,
   active: true,
   engine: 'xelatex',
+  pdfMaxAutoZoom: 0,
 })
 
 const emit = defineEmits<{
@@ -393,6 +396,7 @@ onBeforeUnmount(() => {
         :source-highlights="pdfHighlights"
         :show-back-button="false"
         :active="active"
+        :auto-fit-max-zoom="pdfMaxAutoZoom"
         @pdf-position="handlePdfPosition"
         @navigation-complete="handlePdfNavigationComplete"
         @navigation-cancelled="clearPdfHighlight"

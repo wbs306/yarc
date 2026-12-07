@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { useThemeStore, type ThemeMode } from '@/stores/theme'
-import { usePrefsStore } from '@/stores/prefs'
+import { useThemeStore, PROSE_MAX_LINE_WIDTH_RANGE, type ThemeMode } from '@/stores/theme'
+import { usePrefsStore, DEFAULT_LATEX_PDF_MAX_AUTO_ZOOM, LATEX_PDF_MAX_AUTO_ZOOM_OPTIONS } from '@/stores/prefs'
+import { DEFAULT_CHAT_FORMS } from '@/lib/chat-form'
+import { animateLayout } from '@/lib/view-transition'
 import { useApi } from '@/composables/useApi'
 import { confirm } from '@/composables/useConfirm'
 import {
@@ -1432,6 +1434,14 @@ const resetAllSettings = async () => {
   prefs.searchPageSize = 20
   prefs.workspaceAutoSaveOnSwitch = false
   prefs.markdownSplitEditorPosition = 'left'
+  prefs.latexSplitEditorPosition = 'left'
+  prefs.latexPdfMaxAutoZoom = DEFAULT_LATEX_PDF_MAX_AUTO_ZOOM
+  prefs.chatFormDefault = DEFAULT_CHAT_FORMS.default
+  prefs.chatFormWriting = DEFAULT_CHAT_FORMS.writing
+  prefs.chatLeftDockEnabled = false
+  prefs.headerMerged = true
+  prefs.layoutAnimations = true
+  localStorage.removeItem('yarc-latex-split-ratio')
   localStorage.removeItem('yarc_sort')
   loadLitPrefs()
 }
@@ -1707,11 +1717,44 @@ onBeforeUnmount(() => {
         <div class="card-body">
           <div class="setting-row">
             <div class="row-info">
-              <div class="row-label">编辑器字体大小</div>
-              <div class="row-desc">当前 {{ theme.editor.fontSize }}px</div>
+              <div class="row-label">代码字号</div>
+              <div class="row-desc">当前 {{ theme.editor.fontSize }}px，用于代码和其他文本文件</div>
             </div>
             <div class="row-control" style="flex: 1; max-width: 200px;">
               <input type="range" :value="theme.editor.fontSize" min="10" max="22" step="1" class="range" @input="theme.setEditorSetting('fontSize', Number(($event.target as HTMLInputElement).value))" />
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">正文字号</div>
+              <div class="row-desc">当前 {{ theme.editor.proseFontSize }}px，用于 LaTeX / Markdown 源文件</div>
+            </div>
+            <div class="row-control" style="flex: 1; max-width: 200px;">
+              <input type="range" :value="theme.editor.proseFontSize" min="10" max="24" step="1" class="range" @input="theme.setEditorSetting('proseFontSize', Number(($event.target as HTMLInputElement).value))" />
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">正文最大行宽</div>
+              <div class="row-desc">
+                <template v-if="theme.editor.proseMaxLineWidth">每行最多 {{ theme.editor.proseMaxLineWidth }} 个字符后折行；编辑区更宽时文字居中，LaTeX 分栏按此宽度自动分配编辑器与 PDF</template>
+                <template v-else>不限制：按编辑区宽度折行</template>
+                <template v-if="!theme.editor.lineWrap">（需开启自动换行）</template>
+              </div>
+            </div>
+            <div class="row-control row-control-inline">
+              <input
+                type="range"
+                :value="theme.editor.proseMaxLineWidth || PROSE_MAX_LINE_WIDTH_RANGE.max"
+                :min="PROSE_MAX_LINE_WIDTH_RANGE.min"
+                :max="PROSE_MAX_LINE_WIDTH_RANGE.max"
+                step="2"
+                class="range"
+                :disabled="!theme.editor.proseMaxLineWidth"
+                aria-label="正文最大行宽（字符）"
+                @input="theme.setEditorSetting('proseMaxLineWidth', Number(($event.target as HTMLInputElement).value))"
+              />
+              <div class="toggle-track" :class="{ on: theme.editor.proseMaxLineWidth > 0 }" role="switch" :aria-checked="theme.editor.proseMaxLineWidth > 0" aria-label="限制正文行宽" @click="theme.setEditorSetting('proseMaxLineWidth', theme.editor.proseMaxLineWidth ? 0 : 88)"><div class="toggle-thumb" /></div>
             </div>
           </div>
           <div class="setting-row">
@@ -1732,6 +1775,35 @@ onBeforeUnmount(() => {
               <div class="pill-group">
                 <button class="pill" :class="{ active: prefs.markdownSplitEditorPosition === 'left' }" @click="prefs.markdownSplitEditorPosition = 'left'">编辑在左侧</button>
                 <button class="pill" :class="{ active: prefs.markdownSplitEditorPosition === 'right' }" @click="prefs.markdownSplitEditorPosition = 'right'">编辑在右侧</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">LaTeX 分栏编辑位置</div>
+              <div class="row-desc">显示 PDF 时编辑器在左侧或右侧，也可用工具栏的交换按钮切换</div>
+            </div>
+            <div class="row-control">
+              <div class="pill-group">
+                <button class="pill" :class="{ active: prefs.latexSplitEditorPosition === 'left' }" @click="prefs.latexSplitEditorPosition = 'left'">编辑在左侧</button>
+                <button class="pill" :class="{ active: prefs.latexSplitEditorPosition === 'right' }" @click="prefs.latexSplitEditorPosition = 'right'">编辑在右侧</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">LaTeX PDF 自动缩放上限</div>
+              <div class="row-desc">预览区较宽时不再放大到占满宽度，页面居中、两侧留白；150% 时 10pt 正文约为 15px。手动缩放后保持手动倍率</div>
+            </div>
+            <div class="row-control">
+              <div class="pill-group">
+                <button
+                  v-for="zoom in LATEX_PDF_MAX_AUTO_ZOOM_OPTIONS"
+                  :key="zoom"
+                  class="pill"
+                  :class="{ active: prefs.latexPdfMaxAutoZoom === zoom }"
+                  @click="prefs.latexPdfMaxAutoZoom = zoom"
+                >{{ zoom ? `${Math.round(zoom * 100)}%` : '适合宽度' }}</button>
               </div>
             </div>
           </div>
@@ -1769,6 +1841,68 @@ onBeforeUnmount(() => {
             </div>
             <div class="row-control">
               <div class="toggle-track" :class="{ on: workspaceAutoSaveOnSwitch }" @click="workspaceAutoSaveOnSwitch = !workspaceAutoSaveOnSwitch"><div class="toggle-thumb" /></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-card">
+        <div class="card-header">
+          <h3>界面布局</h3>
+          <p>顶栏、切换动画与 AI 对话位置。写作（打开 LaTeX / Markdown 文件）和其他页面分别记住对话的位置与开关；也可在对话标题栏的位置按钮中切换。Ctrl+Alt+B 开关对话</p>
+        </div>
+        <div class="card-body">
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">合并顶栏</div>
+              <div class="row-desc">桌面端不再单独占一行：品牌、上传和主题移到左侧图标栏，对话开关留在右上角；论文搜索并入快速打开（Ctrl+P 后输入 ?，或直接 Ctrl+K）。安装版开启“窗口控件覆盖”时保留顶栏作为标题栏</div>
+            </div>
+            <div class="row-control">
+              <div class="toggle-track" :class="{ on: prefs.headerMerged }" role="switch" :aria-checked="prefs.headerMerged" aria-label="合并顶栏" @click="animateLayout(() => { prefs.headerMerged = !prefs.headerMerged })"><div class="toggle-thumb" /></div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">切换动画</div>
+              <div class="row-desc">侧栏、对话、分栏和视图切换时平滑过渡；系统开启“减少动态效果”时自动关闭</div>
+            </div>
+            <div class="row-control">
+              <div class="toggle-track" :class="{ on: prefs.layoutAnimations }" role="switch" :aria-checked="prefs.layoutAnimations" aria-label="切换动画" @click="prefs.layoutAnimations = !prefs.layoutAnimations"><div class="toggle-thumb" /></div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">写作时</div>
+              <div class="row-desc">浮动：需要时召出，盖在右侧，不挤占编辑器和 PDF</div>
+            </div>
+            <div class="row-control">
+              <div class="pill-group">
+                <button class="pill" :class="{ active: prefs.chatFormWriting === 'docked' }" @click="prefs.chatFormWriting = 'docked'">停靠右侧</button>
+                <button class="pill" :class="{ active: prefs.chatFormWriting === 'floating' }" @click="prefs.chatFormWriting = 'floating'">浮动</button>
+                <button v-if="prefs.chatLeftDockEnabled" class="pill" :class="{ active: prefs.chatFormWriting === 'left' }" @click="prefs.chatFormWriting = 'left'">左侧</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">阅读与其他页面</div>
+              <div class="row-desc">文献阅读、文献库、代码文件等</div>
+            </div>
+            <div class="row-control">
+              <div class="pill-group">
+                <button class="pill" :class="{ active: prefs.chatFormDefault === 'docked' }" @click="prefs.chatFormDefault = 'docked'">停靠右侧</button>
+                <button class="pill" :class="{ active: prefs.chatFormDefault === 'floating' }" @click="prefs.chatFormDefault = 'floating'">浮动</button>
+                <button v-if="prefs.chatLeftDockEnabled" class="pill" :class="{ active: prefs.chatFormDefault === 'left' }" @click="prefs.chatFormDefault = 'left'">左侧</button>
+              </div>
+            </div>
+          </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">实验：允许对话停靠在左侧</div>
+              <div class="row-desc">与左侧栏共用位置，打开对话时收起侧栏；关闭后已选“左侧”的位置按停靠右侧处理</div>
+            </div>
+            <div class="row-control">
+              <div class="toggle-track" :class="{ on: prefs.chatLeftDockEnabled }" role="switch" :aria-checked="prefs.chatLeftDockEnabled" aria-label="允许对话停靠在左侧" @click="prefs.chatLeftDockEnabled = !prefs.chatLeftDockEnabled"><div class="toggle-thumb" /></div>
             </div>
           </div>
         </div>
@@ -3581,6 +3715,9 @@ onBeforeUnmount(() => {
   justify-content: flex-end;
   gap: 10px;
 }
+.row-control-inline { flex: 1; max-width: 260px; gap: 14px; }
+.row-control-inline .range { flex: 1; min-width: 0; }
+.range:disabled { opacity: 0.45; }
 .row-control :deep(.modern-select) {
   min-width: 132px;
   max-width: 240px;

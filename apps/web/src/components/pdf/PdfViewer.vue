@@ -19,6 +19,7 @@ import { ScrollPluginPackage, Scroller, ScrollStrategy } from '@embedpdf/plugin-
 import { RenderPluginPackage, type RenderCapability } from '@embedpdf/plugin-render/vue'
 import PdfPagePreview from './PdfPagePreview.vue'
 import { PdfPagePreviewCache } from '@/lib/pdf-page-preview-cache'
+import { cappedFitZoom, fitWidthZoom, zoomLevelsMatch } from '@/lib/split-layout'
 import { TilingLayer, TilingPluginPackage } from '@embedpdf/plugin-tiling/vue'
 import { InteractionManagerPluginPackage, GlobalPointerProvider, PagePointerProvider } from '@embedpdf/plugin-interaction-manager/vue'
 import { SelectionLayer, SelectionPluginPackage } from '@embedpdf/plugin-selection/vue'
@@ -37,6 +38,13 @@ const props = defineProps<{
   sourceHighlights?: LatexSyncTexRect[]
   showBackButton?: boolean
   active?: boolean
+  /**
+   * Automatic fit-width never zooms beyond this level (1 = 1 CSS px per PDF
+   * pt); a wider pane centres the page with margins. 0 / unset = plain
+   * fit-width. Manual zooming (buttons, wheel, 宽/页) ends automatic sizing
+   * until the next document.
+   */
+  autoFitMaxZoom?: number
 }>()
 
 const emit = defineEmits<{
@@ -272,8 +280,11 @@ watch(viewportWrapRef, (viewportWrap, oldViewportWrap) => {
   }
   
   cleanupWheelListener()
+  cleanupAutoFitResize()
   
   if (viewportWrap) {
+    autoFitResizeObserver = new ResizeObserver(scheduleAutoFitResize)
+    autoFitResizeObserver.observe(viewportWrap)
     // Capture before EmbedPDF's internal wheel handlers so Shift + wheel can
     // always be converted to horizontal viewport scrolling.
     viewportWrap.addEventListener('wheel', handleWheelZoom, { capture: true, passive: false })
@@ -474,6 +485,96 @@ const cleanupScrollListener = () => {
   layoutUnsub = null
 }
 
+// ── Capped automatic fit ──
+// EmbedPDF's FitWidth recomputes on resize but has no upper bound. While
+// automatic sizing is on, a fit above the cap is replaced by the cap (numeric
+// zoom, so this component re-evaluates it on resize); below the cap the native
+// FitWidth mode is used again.
+let autoFitActive = true
+let autoFitZoom = 0
+let autoFitResizeObserver: ResizeObserver | null = null
+let autoFitResizeTimer: number | null = null
+const autoFitCap = () => (props.autoFitMaxZoom && props.autoFitMaxZoom > 0 ? props.autoFitMaxZoom : 0)
+
+const currentFitWidthZoom = () => {
+  const id = activeDocId.value
+  const viewport = getPluginProvides('viewport')
+  const metrics = id ? viewport?.forDocument?.(id)?.getMetrics?.() : null
+  const spreads: Array<Array<{ rotatedSize: { width: number } }>> | undefined = getDocScroll()?.getSpreadPagesWithRotatedSize?.()
+  if (!metrics || !spreads?.length) return null
+  const pageGap = Number(getPluginProvides('scroll')?.getPageGap?.() ?? 0)
+  let widest = 0
+  for (const spread of spreads) {
+    widest = Math.max(widest, spread.reduce((sum, page, index) => sum + page.rotatedSize.width + (index ? pageGap : 0), 0))
+  }
+  return fitWidthZoom(metrics.clientWidth, Number(viewport?.getViewportGap?.() ?? 0), widest)
+}
+
+const applyCappedAutoFit = () => {
+  const cap = autoFitCap()
+  const zoom = getDocZoom()
+  if (!autoFitActive || !zoom) return
+  const state = zoom.getState?.()
+  if (!cap) {
+    // Cap switched off while we were holding it: return to plain fit-width.
+    if (typeof state?.zoomLevel === 'number' && autoFitZoom) {
+      autoFitZoom = 0
+      zoom.requestZoom?.(ZoomMode.FitWidth)
+    }
+    return
+  }
+  const fit = currentFitWidthZoom()
+  if (fit === null) return
+  const target = cappedFitZoom(fit, cap)
+  if (target < cap) {
+    if (state?.zoomLevel !== ZoomMode.FitWidth) {
+      autoFitZoom = 0
+      zoom.requestZoom?.(ZoomMode.FitWidth)
+    }
+    return
+  }
+  if (typeof state?.zoomLevel === 'number' && zoomLevelsMatch(state.zoomLevel, target)) return
+  autoFitZoom = target
+  zoom.requestZoom?.(target)
+}
+
+/** Called for every zoom state change while automatic sizing may be active. */
+const trackAutoFitState = (state: { zoomLevel?: unknown; currentZoomLevel?: number } | undefined) => {
+  if (!autoFitActive || !autoFitCap() || !state) return
+  const level = state.zoomLevel
+  if (typeof level === 'number') {
+    // A numeric level we did not request means the user zoomed.
+    if (!autoFitZoom || !zoomLevelsMatch(level, autoFitZoom)) autoFitActive = false
+    return
+  }
+  if (level !== ZoomMode.FitWidth) {
+    autoFitActive = false
+    return
+  }
+  if ((state.currentZoomLevel ?? 0) > autoFitCap() + 0.002) {
+    // Not from inside EmbedPDF's dispatch; still before the next paint.
+    queueMicrotask(applyCappedAutoFit)
+  }
+}
+
+const scheduleAutoFitResize = () => {
+  if (!autoFitActive || !autoFitCap()) return
+  if (autoFitResizeTimer !== null) window.clearTimeout(autoFitResizeTimer)
+  autoFitResizeTimer = window.setTimeout(() => {
+    autoFitResizeTimer = null
+    applyCappedAutoFit()
+  }, 160)
+}
+
+const cleanupAutoFitResize = () => {
+  autoFitResizeObserver?.disconnect()
+  autoFitResizeObserver = null
+  if (autoFitResizeTimer !== null) window.clearTimeout(autoFitResizeTimer)
+  autoFitResizeTimer = null
+}
+
+watch(() => props.autoFitMaxZoom, () => { applyCappedAutoFit() })
+
 const setupZoomListener = () => {
   cleanupZoomListener()
   
@@ -495,6 +596,7 @@ const setupZoomListener = () => {
     if (state?.currentZoomLevel !== undefined) {
       zoomLevel.value = state.currentZoomLevel
     }
+    trackAutoFitState(state)
   } catch (err) {
     console.warn('[YARC] Failed to get initial zoom state:', err)
   }
@@ -505,6 +607,7 @@ const setupZoomListener = () => {
       if (newState?.currentZoomLevel !== undefined) {
         zoomLevel.value = newState.currentZoomLevel
       }
+      trackAutoFitState(newState)
     }) || null
     // Auto-fit can issue an instant anchor-restoring scroll after viewport
     // resize. Reapply an unfinished destination using the updated layout.
@@ -747,6 +850,8 @@ watch([pdfUrl, currentDocumentId], ([url, documentId]) => {
   totalPages.value = 0
   documentError.value = ''
   loadingDocument.value = !!url
+  autoFitActive = true
+  autoFitZoom = 0
 
   // The EmbedPDF component is keyed by documentId and will remount for a new
   // paper. Keeping PdfViewer mounted while the list is shown preserves the
@@ -763,6 +868,7 @@ onBeforeUnmount(() => {
   cleanupScrollListener()
   cleanupWheelZoomPreview()
   cleanupWheelListener()
+  cleanupAutoFitResize()
   documentUnsubs.forEach((unsub) => unsub())
   document.removeEventListener('keydown', handlePdfCopyKeydown, true)
   window.removeEventListener('offline', handlePdfOffline)
@@ -930,12 +1036,15 @@ const previewToolbarZoom = (factor: number) => {
 
 const zoomIn = () => previewToolbarZoom(BUTTON_ZOOM_STEP)
 const zoomOut = () => previewToolbarZoom(1 / BUTTON_ZOOM_STEP)
+// Explicit fit buttons end the capped automatic sizing.
 const fitWidth = () => {
   cleanupWheelZoomPreview()
+  autoFitActive = false
   getDocZoom()?.requestZoom?.(ZoomMode.FitWidth)
 }
 const fitPage = () => {
   cleanupWheelZoomPreview()
+  autoFitActive = false
   getDocZoom()?.requestZoom?.(ZoomMode.FitPage)
 }
 

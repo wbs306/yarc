@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { inject, provide, ref, watch, nextTick, type Ref } from 'vue'
+import { inject, provide, reactive, ref, watch, nextTick, type Ref } from 'vue'
 import type { FileNode } from '@yarc/shared'
 
 defineOptions({ name: 'FileTree' })
@@ -12,6 +12,11 @@ const props = withDefaults(defineProps<{
   creatingType?: 'file' | 'directory'
   parentPath?: string
   loadingPaths?: ReadonlySet<string>
+  /**
+   * Workspace identity (e.g. project id) for remembering expanded folders;
+   * read by the root tree only. Each workspace starts collapsed.
+   */
+  expansionScope?: string
 }>(), {
   selectedPath: '',
   level: 0,
@@ -32,48 +37,118 @@ const emit = defineEmits<{
   expand: [node: FileNode]
 }>()
 
-const loadExpandedPaths = () => {
+// The global file area keeps the historical key.
+const expandedStorageKey = (scope?: string) => (scope ? `yarc_workspace_expanded_dirs:${scope}` : 'yarc_workspace_expanded_dirs')
+
+const loadExpandedPaths = (scope?: string) => {
   try {
-    const parsed = JSON.parse(localStorage.getItem('yarc_workspace_expanded_dirs') || '[]')
+    const parsed = JSON.parse(localStorage.getItem(expandedStorageKey(scope)) || '[]')
     return new Set(Array.isArray(parsed) ? parsed.filter((path) => typeof path === 'string') : [])
   } catch {
     return new Set<string>()
   }
 }
 
-// All recursive levels share one expansion set. Previously every directory
-// instance parsed and rewrote the full localStorage record on file selection.
-const expanded = inject<Ref<Set<string>> | undefined>('yarc-file-tree-expanded', undefined) ?? ref<Set<string>>(loadExpandedPaths())
+// All recursive levels share one expansion set (and the root's persistence).
+// Previously every directory instance parsed and rewrote the full
+// localStorage record on file selection.
+const injectedExpanded = inject<Ref<Set<string>> | undefined>('yarc-file-tree-expanded', undefined)
+const isRootTree = !injectedExpanded
+const expanded = injectedExpanded ?? ref<Set<string>>(loadExpandedPaths(props.expansionScope))
 provide('yarc-file-tree-expanded', expanded)
-const persistExpandedPaths = () => {
-  localStorage.setItem('yarc_workspace_expanded_dirs', JSON.stringify(Array.from(expanded.value)))
+const persistExpandedPaths = inject<(() => void) | undefined>('yarc-file-tree-persist', undefined) ?? (() => {
+  try {
+    localStorage.setItem(expandedStorageKey(props.expansionScope), JSON.stringify(Array.from(expanded.value)))
+  } catch { /* storage is optional */ }
+})
+provide('yarc-file-tree-persist', persistExpandedPaths)
+
+if (isRootTree) {
+  watch(() => props.expansionScope, (scope) => {
+    expanded.value = loadExpandedPaths(scope)
+    expandAncestors(props.selectedPath)
+  })
 }
 
-watch(
-  () => props.selectedPath,
-  (path) => {
-    const segments = (path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
-    segments.pop()
-    if (!segments.length) return
+/** Expand every folder above `path`; returns whether anything changed. */
+function expandAncestors(path: string | undefined) {
+  const segments = (path || '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').split('/').filter(Boolean)
+  segments.pop()
+  if (!segments.length) return false
 
-    const next = new Set(expanded.value)
-    const added: string[] = []
-    let ancestor = ''
-    for (const segment of segments) {
-      ancestor = ancestor ? `${ancestor}/${segment}` : segment
-      if (next.has(ancestor)) continue
-      next.add(ancestor)
-      added.push(ancestor)
+  const next = new Set(expanded.value)
+  let added = false
+  let ancestor = ''
+  for (const segment of segments) {
+    ancestor = ancestor ? `${ancestor}/${segment}` : segment
+    if (next.has(ancestor)) continue
+    next.add(ancestor)
+    added = true
+  }
+  if (!added) return false
+
+  expanded.value = next
+  persistExpandedPaths()
+  return true
+}
+
+watch(() => props.selectedPath, (path) => { expandAncestors(path) }, { immediate: true })
+
+const collapseAll = () => {
+  if (!expanded.value.size) return
+  expanded.value = new Set()
+  persistExpandedPaths()
+}
+
+// Expand to the selected file and scroll it into view. Folders load lazily,
+// so wait (briefly) for the row to appear.
+const revealSelected = () => {
+  if (!props.selectedPath) return
+  expandAncestors(props.selectedPath)
+  const started = performance.now()
+  const find = () => {
+    const row = treeRoot.value?.querySelector<HTMLElement>('.file-node.active')
+    if (row) {
+      row.scrollIntoView({ block: 'center', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
+      row.focus({ preventScroll: true })
+      return
     }
-    if (!added.length) return
-
-    expanded.value = next
-    persistExpandedPaths()
-  },
-  { immediate: true },
-)
+    if (performance.now() - started < 1500) window.requestAnimationFrame(find)
+  }
+  void nextTick(find)
+}
 
 const isExpanded = (node: FileNode) => expanded.value.has(node.path)
+
+// Expand/collapse animates the real height so rows below glide instead of
+// jumping. Very tall listings and reduced-motion users switch instantly.
+const MAX_ANIMATED_HEIGHT = 1600
+const prefersReducedMotion = () => window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false
+const animateSubtree = (el: Element, done: () => void, entering: boolean) => {
+  const element = el as HTMLElement
+  const height = element.scrollHeight
+  if (prefersReducedMotion() || !height || height > MAX_ANIMATED_HEIGHT || typeof element.animate !== 'function') {
+    done()
+    return
+  }
+  element.style.overflow = 'hidden'
+  const frames = [
+    { height: '0px', opacity: 0, transform: 'translateY(-3px)' },
+    { height: `${height}px`, opacity: 1, transform: 'translateY(0)' },
+  ]
+  const animation = element.animate(entering ? frames : [...frames].reverse(), {
+    duration: Math.round((entering ? 150 : 120) + Math.min(90, height / 12)),
+    easing: 'cubic-bezier(0.2, 0.8, 0.3, 1)',
+  })
+  const finish = () => {
+    element.style.overflow = ''
+    done()
+  }
+  animation.onfinish = finish
+  animation.oncancel = finish
+}
+const onSubtreeEnter = (el: Element, done: () => void) => animateSubtree(el, done, true)
+const onSubtreeLeave = (el: Element, done: () => void) => animateSubtree(el, done, false)
 
 const requestExpandedDirectories = () => {
   for (const node of props.nodes) {
@@ -90,9 +165,11 @@ watch(
   { immediate: true },
 )
 
-const renamingPath = ref<string | null>(null)
-const renamingValue = ref('')
-const renameInput = ref<HTMLInputElement | null>(null)
+// Rename state is shared by every recursive level: the context menu calls
+// startRename on the root tree, but the node may live in a nested level.
+const renameState = inject<{ path: string | null; value: string } | undefined>('yarc-file-tree-rename', undefined)
+  ?? reactive({ path: null as string | null, value: '' })
+provide('yarc-file-tree-rename', renameState)
 const creatingValue = ref('')
 const treeRoot = ref<HTMLElement | null>(null)
 const draggingPath = ref<string | null>(null)
@@ -137,7 +214,7 @@ const toggle = (node: FileNode) => {
 }
 
 const handleNodeClick = (node: FileNode) => {
-  if (renamingPath.value) return
+  if (renameState.path) return
   if (node.type === 'directory') {
     toggle(node)
     return
@@ -153,26 +230,35 @@ const handleContextMenu = (e: MouseEvent, node: FileNode | null) => {
 
 const startRename = async (node: FileNode) => {
   if (node.readonly) return
-  renamingPath.value = node.path
-  renamingValue.value = node.name
+  renameState.path = node.path
+  renameState.value = node.name
   await nextTick()
-  renameInput.value?.focus()
-  renameInput.value?.select()
+  // The input may belong to a nested level; it is still inside this root.
+  const input = treeRoot.value?.querySelector<HTMLInputElement>('.file-node.renaming .rename-input')
+  input?.focus()
+  // Select the name without its extension, as in VS Code.
+  const dot = node.type === 'file' ? node.name.lastIndexOf('.') : -1
+  input?.setSelectionRange(0, dot > 0 ? dot : node.name.length)
 }
 
 const confirmRename = (node: FileNode) => {
-  const newName = renamingValue.value.trim()
-  renamingPath.value = null
+  // Enter removes the input, which may also fire blur: submit only once.
+  if (renameState.path !== node.path) return
+  const newName = renameState.value.trim()
+  renameState.path = null
   if (!newName || newName === node.name) return
   emit('rename', node, newName)
 }
 
 const cancelRename = () => {
-  renamingPath.value = null
-  renamingValue.value = ''
+  renameState.path = null
+  renameState.value = ''
 }
 
 const handleRenameKeydown = (e: KeyboardEvent, node: FileNode) => {
+  // The input sits inside the row, whose Enter/Space handlers would open the
+  // file and swallow typed spaces.
+  e.stopPropagation()
   if (e.key === 'Enter') {
     e.preventDefault()
     confirmRename(node)
@@ -231,7 +317,7 @@ const handleTreeClick = (e: MouseEvent) => {
   if (props.creatingParentPath !== undefined && creatingValue.value.trim() === '') {
     cancelCreate()
   }
-  if (renamingPath.value && renamingValue.value.trim() === '') {
+  if (renameState.path && renameState.value.trim() === '') {
     cancelRename()
   }
 }
@@ -265,7 +351,7 @@ const isProtectedDropDir = (path?: string | null) => {
   const normalized = normalizePath(path)
   return normalized === 'papers' || normalized.startsWith('papers/')
 }
-const canDragNode = (node: FileNode) => !node.readonly && renamingPath.value !== node.path && props.creatingParentPath === undefined
+const canDragNode = (node: FileNode) => !node.readonly && renameState.path !== node.path && props.creatingParentPath === undefined
 const canDropIntoDir = (path: string, readonly = false) => !readonly && !isProtectedDropDir(path)
 const isExternalFileDrag = (event: DragEvent) => Array.from(event.dataTransfer?.types || []).includes('Files')
 const getDroppedFiles = (event: DragEvent) => Array.from(event.dataTransfer?.files || [])
@@ -357,7 +443,7 @@ const handleTreeContextMenu = (event: MouseEvent) => {
 
 const isDropTarget = (path: string) => dropTargetPath.value === path
 
-defineExpose({ startRename })
+defineExpose({ startRename, collapseAll, revealSelected })
 </script>
 
 <template>
@@ -403,7 +489,7 @@ defineExpose({ startRename })
           active: selectedPath === node.path,
           directory: node.type === 'directory',
           readonly: node.readonly,
-          renaming: renamingPath === node.path,
+          renaming: renameState.path === node.path,
           dragging: draggingPath === node.path,
           'drop-target': isDropTarget(node.path),
         }"
@@ -464,13 +550,12 @@ defineExpose({ startRename })
         </span>
         
         <!-- Normal file name display -->
-        <span v-if="renamingPath !== node.path" class="file-name">{{ node.name }}</span>
+        <span v-if="renameState.path !== node.path" class="file-name">{{ node.name }}</span>
         
         <!-- Inline rename input -->
         <input
           v-else
-          ref="renameInput"
-          v-model="renamingValue"
+          v-model="renameState.value"
           class="rename-input"
           @click.stop
           @keydown="handleRenameKeydown($event, node)"
@@ -511,7 +596,7 @@ defineExpose({ startRename })
         </div>
       </div>
 
-      <Transition name="tree-expand">
+      <Transition :css="false" @enter="onSubtreeEnter" @leave="onSubtreeLeave">
         <FileTree
           v-if="node.type === 'directory' && node.children?.length && isExpanded(node)"
           :nodes="node.children"
@@ -551,12 +636,13 @@ defineExpose({ startRename })
   display: flex;
   align-items: center;
   gap: 6px;
-  min-height: 32px;
-  padding: 4px 10px 4px 0;
+  /* Compact rows: more of a project fits without scrolling. */
+  min-height: 28px;
+  padding: 3px 10px 3px 0;
   border-radius: 6px;
   color: var(--color-text-secondary);
   cursor: pointer;
-  transition: all 0.15s ease;
+  transition: background-color 0.15s ease, color 0.15s ease, box-shadow 0.15s ease, opacity 0.15s ease;
   user-select: none;
   position: relative;
   margin: 0 6px;
@@ -621,7 +707,7 @@ defineExpose({ startRename })
   justify-content: center;
   flex-shrink: 0;
   opacity: 0;
-  transition: all 0.15s ease;
+  transition: opacity 0.15s ease, transform 0.18s cubic-bezier(0.2, 0.8, 0.3, 1);
   color: var(--color-text-muted);
   overflow: hidden;
 }
@@ -731,26 +817,6 @@ defineExpose({ startRename })
 /* Category children (for create input inside directory) */
 .category-children {
   padding-left: 0;
-}
-
-/* Tree expand animation */
-.tree-expand-enter-active {
-  animation: tree-slide-in 0.15s ease-out;
-}
-
-.tree-expand-leave-active {
-  animation: tree-slide-in 0.12s ease-in reverse;
-}
-
-@keyframes tree-slide-in {
-  from {
-    opacity: 0;
-    transform: translateY(-4px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
 }
 
 @keyframes file-tree-spin {

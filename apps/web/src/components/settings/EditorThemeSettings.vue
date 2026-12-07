@@ -57,7 +57,7 @@ console.log(describe(paper))`)
         </div>
       </div>
       <div class="editor-theme-preview">
-        <CodeEditor :model-value="editorPreview" :language="previewLanguage" readonly :font-size="theme.editor.fontSize" :tab-size="theme.editor.tabSize" :line-wrap="theme.editor.lineWrap" :line-numbers="theme.editor.lineNumbers" />
+        <CodeEditor :model-value="editorPreview" :language="previewLanguage" readonly :font-size="previewLanguage === 'latex' ? theme.editor.proseFontSize : theme.editor.fontSize" :tab-size="theme.editor.tabSize" :line-wrap="theme.editor.lineWrap" :line-numbers="theme.editor.lineNumbers" />
       </div>
     </div>
   </div>

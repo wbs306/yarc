@@ -3,6 +3,7 @@ import { ref, computed } from 'vue'
 import { useApi } from '@/composables/useApi'
 import { createClientId } from '@/lib/id'
 import { notifyInBackground } from '@/lib/desktop-notifications'
+import { STREAM_DRAIN_MS, safeRevealEnd, streamRevealCount } from '@/lib/stream-pacing'
 import type { ChatThinkingLevel, ConversationModelSettings, CurrentChatResource, PiExtensionCommandInfo, PiTuiSurfaceState, ThinkingLevel } from '@yarc/shared'
 
 export interface ChatSegment { type: 'text' | 'thinking' | 'tool' | 'error' | 'compaction' | 'branch_summary'; text?: string; toolCallId?: string }
@@ -119,6 +120,9 @@ export const useChatStore = defineStore('chat', () => {
   const reasoningEffort = ref<ChatThinkingLevel>('off')
   const modelsError = ref('')
   const chatError = ref('')
+  // True while a newly selected conversation's history is being fetched, so
+  // the panel can show a skeleton instead of flashing the empty state.
+  const historyLoading = ref(false)
   const pendingPrompt = ref('')
   const composerUpdate = ref<{ text: string; selectionStart: number; selectionEnd: number; revision: number } | null>(null)
   const currentContextUsage = ref<ContextUsageInfo | null>(null)
@@ -137,7 +141,16 @@ export const useChatStore = defineStore('chat', () => {
   const activeStreams = new Map<string, string>()
   const abortControllers = new Map<string, AbortController>()
   const streamEventSequences = new Map<string, number>()
-  const textQueues = new Map<string, { buf: string; timer: number | null }>()
+  // Streamed text waiting to be revealed, per assistant message (see enqueue).
+  type TextQueue = { buf: string; timer: number | null; frame: number | null; deadline: number; last: number }
+  const textQueues = new Map<string, TextQueue>()
+  const cancelTextQueue = (queued: TextQueue | undefined) => {
+    if (!queued) return
+    if (queued.timer !== null) window.clearTimeout(queued.timer)
+    if (queued.frame !== null) window.cancelAnimationFrame(queued.frame)
+    queued.timer = null
+    queued.frame = null
+  }
   // Reconnect replay maps temporary assistant IDs to canonical Pi entry IDs
   // mid-stream, but later tool events still reference the temporary ID.
   const assistantEntryAliases = new Map<string, string>()
@@ -541,8 +554,7 @@ export const useChatStore = defineStore('chat', () => {
       // server-owned and keeps writing to streamBuffer for later replay.
       detachedStreams.add(convId)
       if (messageId) {
-        const queued = textQueues.get(messageId)
-        if (queued && queued.timer !== null) window.clearTimeout(queued.timer)
+        cancelTextQueue(textQueues.get(messageId))
         textQueues.delete(messageId)
         // Replaying from zero after a route switch avoids losing events that
         // were accepted by the old socket but still sitting in its UI queue.
@@ -985,76 +997,82 @@ export const useChatStore = defineStore('chat', () => {
       currentBranchId.value = null
       currentContextUsage.value = null
       clearRuntimeUi()
+      historyLoading.value = true
     }
 
-    currentConvId.value = id
-    chatError.value = ''
-    const conversation = conversations.value.find(c => c.id === id)
-    if (previousConversationId !== id) {
-      currentModel.value = conversation?.modelSettings?.model || conversation?.model || ''
-      reasoningEffort.value = conversation?.modelSettings?.reasoningEffort || 'off'
-    }
-    const revision = settingsRevision
-    settingsLoadError = ''
-    settingsLoad = (async () => {
-      try {
-        await settingsWrites.get(id)
-        const result = await api.getConversationModelSettings(id)
-        if (selection !== conversationSelectionSeq || currentConvId.value !== id || revision !== settingsRevision) return
-        currentModel.value = result.modelSettings?.model || result.model || ''
-        reasoningEffort.value = result.modelSettings?.reasoningEffort || 'off'
-        if (conversation) { conversation.model = result.model; conversation.modelSettings = result.modelSettings }
-      } catch (error) {
-        if (selection === conversationSelectionSeq && currentConvId.value === id) {
-          settingsLoadError = `加载模型设置失败：${(error as Error).message}`
-          chatError.value = settingsLoadError
-        }
+    try {
+      currentConvId.value = id
+      chatError.value = ''
+      const conversation = conversations.value.find(c => c.id === id)
+      if (previousConversationId !== id) {
+        currentModel.value = conversation?.modelSettings?.model || conversation?.model || ''
+        reasoningEffort.value = conversation?.modelSettings?.reasoningEffort || 'off'
       }
-    })()
-    // Model settings and history are independent. Keep send() waiting on
-    // settingsLoad, but do not hide messages behind a slow settings request.
-    const settingsForSelection = settingsLoad
-    const history = preloaded?.conversationId === id ? preloaded : preloadConversationHistory(id)
-    const loadedBranches = await history.branches ?? await loadBranches(id)
-    if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-    branches.value = loadedBranches
-
-    const pref = convBranchPrefs.get(id)
-    const main = loadedBranches.find(b => b.branchName === 'main')
-    const target = (pref && loadedBranches.find(b => b.id === pref)?.id) || main?.id || loadedBranches[0]?.id
-
-    if (target) {
-      currentBranchId.value = target
-      const preloadedMessages = history.branchId === target ? await history.messages : null
-      if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-      if (preloadedMessages !== null) setBranchMessages(target, preloadedMessages)
-      else await loadBranchMsgs(id, target)
-      if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-      // History is already rendered. Both requests may wait for the same Pi
-      // Runtime to start, so issue them together instead of back to back.
-      // The runtime snapshot still finishes before attachStream because it
-      // resets runtime UI state that the stream replay then fills in.
-      await Promise.all([settingsForSelection, loadContextUsage(id, target), loadRuntimeSnapshot(id, target)])
-      if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-      if (!conversation?.modelSettings && revision === settingsRevision) {
-        const level = loadedBranches.find(b => b.id === target)?.thinkingLevel
-        if (level && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)) {
-          reasoningEffort.value = level as ChatThinkingLevel
+      const revision = settingsRevision
+      settingsLoadError = ''
+      settingsLoad = (async () => {
+        try {
+          await settingsWrites.get(id)
+          const result = await api.getConversationModelSettings(id)
+          if (selection !== conversationSelectionSeq || currentConvId.value !== id || revision !== settingsRevision) return
+          currentModel.value = result.modelSettings?.model || result.model || ''
+          reasoningEffort.value = result.modelSettings?.reasoningEffort || 'off'
+          if (conversation) { conversation.model = result.model; conversation.modelSettings = result.modelSettings }
+        } catch (error) {
+          if (selection === conversationSelectionSeq && currentConvId.value === id) {
+            settingsLoadError = `加载模型设置失败：${(error as Error).message}`
+            chatError.value = settingsLoadError
+          }
         }
+      })()
+      // Model settings and history are independent. Keep send() waiting on
+      // settingsLoad, but do not hide messages behind a slow settings request.
+      const settingsForSelection = settingsLoad
+      const history = preloaded?.conversationId === id ? preloaded : preloadConversationHistory(id)
+      const loadedBranches = await history.branches ?? await loadBranches(id)
+      if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+      branches.value = loadedBranches
+
+      const pref = convBranchPrefs.get(id)
+      const main = loadedBranches.find(b => b.branchName === 'main')
+      const target = (pref && loadedBranches.find(b => b.id === pref)?.id) || main?.id || loadedBranches[0]?.id
+
+      if (target) {
+        currentBranchId.value = target
+        const preloadedMessages = history.branchId === target ? await history.messages : null
+        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+        if (preloadedMessages !== null) setBranchMessages(target, preloadedMessages)
+        else await loadBranchMsgs(id, target)
+        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+        historyLoading.value = false
+        // History is already rendered. Both requests may wait for the same Pi
+        // Runtime to start, so issue them together instead of back to back.
+        // The runtime snapshot still finishes before attachStream because it
+        // resets runtime UI state that the stream replay then fills in.
+        await Promise.all([settingsForSelection, loadContextUsage(id, target), loadRuntimeSnapshot(id, target)])
+        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+        if (!conversation?.modelSettings && revision === settingsRevision) {
+          const level = loadedBranches.find(b => b.id === target)?.thinkingLevel
+          if (level && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)) {
+            reasoningEffort.value = level as ChatThinkingLevel
+          }
+        }
+      } else {
+        currentBranchId.value = null
+        currentContextUsage.value = null
+        await settingsForSelection
       }
-    } else {
-      currentBranchId.value = null
-      currentContextUsage.value = null
-      await settingsForSelection
+      if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+
+      syncStream()
+      refreshActiveInteraction()
+      await attachStream(id)
+
+      // Detect subagent runs in loaded messages for real-time tracking
+      if (selection === conversationSelectionSeq && currentConvId.value === id) detectSubagentRuns().catch(() => {})
+    } finally {
+      if (selection === conversationSelectionSeq) historyLoading.value = false
     }
-    if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-
-    syncStream()
-    refreshActiveInteraction()
-    await attachStream(id)
-
-    // Detect subagent runs in loaded messages for real-time tracking
-    if (selection === conversationSelectionSeq && currentConvId.value === id) detectSubagentRuns().catch(() => {})
   }
 
   const switchBranch = async (branchId: string) => {
@@ -1628,7 +1646,7 @@ export const useChatStore = defineStore('chat', () => {
   const flushTextQueue = (m: Message, c: string) => {
     const queued = textQueues.get(m.id)
     if (!queued) return
-    if (queued.timer !== null) window.clearTimeout(queued.timer)
+    cancelTextQueue(queued)
     textQueues.delete(m.id)
     if (queued.buf) appendText(m, queued.buf, c)
   }
@@ -1638,11 +1656,42 @@ export const useChatStore = defineStore('chat', () => {
     for (const message of branchCache.value.get(branchId) || []) flushTextQueue(message, conversationId)
   }
 
+  // Reveal buffered text once per display frame, in even shares that finish
+  // within STREAM_DRAIN_MS of the latest chunk. The old fixed 6 chars per
+  // 16 ms timer drifted against the display refresh (uneven steps) and fell
+  // behind fast models, then dumped the backlog at once.
+  const scheduleTextReveal = (id: string, m: Message, c: string, q: TextQueue) => {
+    if (q.timer !== null || q.frame !== null) return
+    const step = () => {
+      q.timer = null
+      q.frame = null
+      if (textQueues.get(id) !== q) return
+      const now = performance.now()
+      const count = safeRevealEnd(q.buf, streamRevealCount(q.buf.length, now - q.last, q.deadline - q.last))
+      q.last = now
+      const chunk = q.buf.slice(0, count)
+      q.buf = q.buf.slice(count)
+      if (chunk) appendText(m, chunk, c)
+      if (q.buf) scheduleTextReveal(id, m, c, q)
+      else textQueues.delete(id)
+    }
+    // Background tabs get no animation frames; keep the text moving anyway.
+    if (document.hidden) q.timer = window.setTimeout(step, 100)
+    else q.frame = window.requestAnimationFrame(step)
+  }
+
   const enqueue = (m: Message, t: string, c: string) => {
-    const id = m.id; const q = textQueues.get(id) || { buf: '', timer: null }; q.buf += t; textQueues.set(id, q)
-    if (q.timer !== null) return
-    const tick = () => { const s = textQueues.get(id); if (!s) return; const n = Math.max(1, Math.min(6, Math.ceil(s.buf.length / 18))); const chunk = s.buf.slice(0, n); s.buf = s.buf.slice(n); if (chunk) appendText(m, chunk, c); s.timer = s.buf ? window.setTimeout(tick, 16) : (textQueues.delete(id), null) }
-    q.timer = window.setTimeout(tick, 16)
+    const id = m.id
+    const now = performance.now()
+    let q = textQueues.get(id)
+    if (!q) {
+      q = { buf: '', timer: null, frame: null, deadline: now, last: now }
+      textQueues.set(id, q)
+    }
+    if (!q.buf) q.last = now
+    q.buf += t
+    q.deadline = now + STREAM_DRAIN_MS
+    scheduleTextReveal(id, m, c, q)
   }
 
   const resolveEventAssistant = (d: any, fallback: Message, convId: string): Message => {
@@ -1945,8 +1994,7 @@ export const useChatStore = defineStore('chat', () => {
       // reconnect on the same page: previously rendered temporary assistant
       // messages must not receive the full replay a second time.
       for (const messageId of replayAssistantIds) {
-        const queued = textQueues.get(messageId)
-        if (queued && queued.timer !== null) window.clearTimeout(queued.timer)
+        cancelTextQueue(textQueues.get(messageId))
         textQueues.delete(messageId)
         assistantEntryAliases.delete(messageId)
       }
@@ -2127,7 +2175,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   return {
-    conversations, currentConvId, messages, models, modelsError, chatError, pendingPrompt, composerUpdate, currentContextUsage,
+    conversations, currentConvId, messages, historyLoading, models, modelsError, chatError, pendingPrompt, composerUpdate, currentContextUsage,
     currentModel, reasoningEffort, isStreaming, streamingConvId, streamingMessageId, streamingContent,
     pdfContext, branches, currentBranchId, branchCache, interactions, activeInteractionId, activeInteraction,
     notificationInteractions, btwItems, btwPanelOpen,

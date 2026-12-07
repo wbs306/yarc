@@ -116,6 +116,10 @@ const onAuxClick = (event: MouseEvent, key: string) => {
     <div v-if="$slots.actions" class="workbench-tab-actions">
       <slot name="actions" />
     </div>
+    <!-- App-wide controls when the top bar is folded into the strip. -->
+    <div v-if="$slots.global" class="workbench-tab-global">
+      <slot name="global" />
+    </div>
   </div>
 </template>
 
@@ -264,6 +268,14 @@ const onAuxClick = (event: MouseEvent, key: string) => {
 }
 /* The slot may render nothing, e.g. for a plain text file. */
 .workbench-tab-actions:empty { display: none; }
+.workbench-tab-global {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+  padding: 0 8px 0 6px;
+  border-left: 1px solid var(--color-border);
+}
 
 /* Touch devices have no hover to reveal the close button. */
 @media (hover: none) {

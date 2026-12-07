@@ -10,7 +10,16 @@ const prefs = usePrefsStore()
 const paperStore = usePaperStore()
 const api = useApi()
 
-const props = defineProps<{ autofocus?: boolean }>()
+const props = defineProps<{
+  autofocus?: boolean
+  /**
+   * Inside the quick-open palette: the filters and results render inline
+   * below the field (always shown) instead of a dropdown under the top bar.
+   */
+  embedded?: boolean
+  /** Show the import / summary status chips here (e.g. the tab strip) instead of in the field. */
+  statusTarget?: HTMLElement | null
+}>()
 
 interface SearchFilters {
   source: PaperSource
@@ -29,13 +38,25 @@ const emit = defineEmits<{
   (e: 'save', papers: SearchResult[]): void
   (e: 'importPdf', papers: SearchResult[]): void
   (e: 'readPdf', paper: SearchResult): void
+  /** Embedded: Esc with an empty field. */
+  (e: 'dismiss'): void
+  /** Embedded: Backspace with an empty field (back to file search). */
+  (e: 'back'): void
+  /** Embedded: results arrived from the agent; the host should show them. */
+  (e: 'reveal'): void
 }>()
 
 const isExpanded = ref(false)
+// Embedded in the palette the filters and results are always shown.
+const resultsOpen = computed(() => props.embedded || isExpanded.value)
 const dropdownRef = ref<HTMLDivElement>()
 const dropdownStyle = ref<Record<string, string>>({})
 
 const updateDropdownStyle = () => {
+  if (props.embedded) {
+    dropdownStyle.value = {}
+    return
+  }
   if (!containerRef.value) return
   const rect = containerRef.value.getBoundingClientRect()
   dropdownStyle.value = {
@@ -157,6 +178,7 @@ const applyAgentSearchResults = (event: Event) => {
   selectedPapers.value.clear()
   expandedAbstracts.value.clear()
   expand(false)
+  if (props.embedded) emit('reveal')
 }
 
 const search = async () => {
@@ -246,19 +268,25 @@ const readPdf = (paper: SearchResult) => {
 }
 
 const handleKeydown = (e: KeyboardEvent) => {
+  if (e.isComposing) return
   if (e.key === 'Enter') {
     page.value = 1
     search()
   }
   if (e.key === 'Escape') {
     if (query.value) {
+      // Embedded: the palette must not close as well.
+      if (props.embedded) e.stopPropagation()
       query.value = ''
       results.value = []
       total.value = 0
+    } else if (props.embedded) {
+      emit('dismiss')
     } else {
       isExpanded.value = false
     }
   }
+  if (e.key === 'Backspace' && props.embedded && !query.value) emit('back')
 }
 
 const nextPage = () => { if (page.value * pageSize.value < total.value) { page.value++; search() } }
@@ -521,7 +549,7 @@ const openTaskFailures = async (scope: FailureScope, jobIds: string[] = []) => {
     return
   }
   const requestId = ++taskFailuresRequestId
-  isExpanded.value = false
+  if (!props.embedded) isExpanded.value = false
   failureScope.value = scope
   failureJobIds.value = jobIds
   taskFailuresLoadError.value = ''
@@ -654,6 +682,7 @@ const applyPaperStatusEvent = (event: Event) => {
 }
 
 watch(isExpanded, (val) => {
+  if (props.embedded) return
   if (val) {
     updateDropdownStyle()
     nextTick(() => document.addEventListener('mousedown', handleClickOutside))
@@ -692,6 +721,14 @@ onMounted(() => {
   if (props.autofocus) nextTick(() => searchInput.value?.focus())
 })
 
+defineExpose({
+  /** Focus the field; `text` replaces the query (e.g. typed after "?" in the palette). */
+  focus: (text?: string) => {
+    if (text !== undefined) query.value = text
+    expand(true)
+  },
+})
+
 onUnmounted(() => {
   document.removeEventListener('mousedown', handleTaskFailuresOutside)
   document.removeEventListener('keydown', handleTaskFailuresKeydown, true)
@@ -711,7 +748,7 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <div ref="containerRef" class="search-container" :class="{ expanded: isExpanded }">
+  <div ref="containerRef" class="search-container" :class="{ expanded: isExpanded, embedded }">
     <!-- Main Input -->
     <div class="search-main" @click="handleSearchMainClick">
       <div class="search-icon-wrap">
@@ -725,10 +762,12 @@ onUnmounted(() => {
         v-model="query"
         @keydown="handleKeydown"
         @focus="expand(false)"
-        placeholder="搜索论文标题、作者、关键词..."
+        :placeholder="embedded ? '搜索论文：标题、作者、关键词，Enter 搜索（退格返回文件）' : '搜索论文标题、作者、关键词...（Ctrl+K）'"
         class="search-input"
       />
       <div class="search-actions">
+        <!-- With the top bar folded away the chips live in the tab strip. -->
+        <Teleport :to="statusTarget || 'body'" :disabled="!statusTarget">
         <div v-if="activeTaskSummary" ref="taskStatusRef" class="import-status active">
           <button
             type="button"
@@ -798,6 +837,7 @@ onUnmounted(() => {
             @click.stop.prevent="dismissSummaryStatus"
           >×</button>
         </div>
+        </Teleport>
         <button v-if="isExpanded && query" class="clear-btn" @mousedown.prevent="query = ''; results = []; total = 0">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" />
@@ -840,8 +880,8 @@ onUnmounted(() => {
     </Teleport>
 
     <!-- Dropdown — Teleport 到 body 避免被 header 裁剪 -->
-    <Teleport to="body">
-    <div v-if="isExpanded" ref="dropdownRef" class="search-dropdown" :style="dropdownStyle">
+    <Teleport to="body" :disabled="embedded">
+    <div v-if="resultsOpen" ref="dropdownRef" class="search-dropdown" :class="{ embedded }" :style="dropdownStyle">
       <!-- Source Tabs -->
       <div class="source-tabs desktop-only">
         <button
@@ -1359,6 +1399,33 @@ onUnmounted(() => {
   overflow-x: hidden;
   scroll-padding-bottom: var(--list-scroll-bottom-gap, 84px);
 }
+
+/* Embedded in the quick-open palette: a plain field over inline results. */
+.search-container.embedded { width: 100%; }
+.search-container.embedded .search-main,
+.search-container.embedded.expanded .search-main,
+.search-container.embedded .search-main:hover {
+  min-height: 46px;
+  border: none;
+  border-bottom: 1px solid var(--color-border);
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+.search-container.embedded .search-icon-wrap { padding: 0 2px 0 16px; color: var(--color-text-muted); }
+.search-container.embedded .search-icon-wrap svg { width: 15px; height: 15px; }
+.search-container.embedded .search-input { font-size: 14px; }
+.search-dropdown.embedded {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  animation: none;
+  max-height: none;
+  overflow: visible;
+}
+/* Status chips shown in the tab strip. */
+.strip-task-status .import-status { padding: 2px 8px; font-size: 11px; }
 
 @keyframes dropdownIn {
   from { opacity: 0; transform: translateY(-8px); }

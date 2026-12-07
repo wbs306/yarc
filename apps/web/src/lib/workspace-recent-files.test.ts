@@ -42,11 +42,11 @@ test('invalid, legacy and duplicate records do not become ambiguous entries', ()
   ])), [valid])
 })
 
-test('keeps the eight most recent files across workspace scopes', () => {
+test('keeps the sixteen most recent files across workspace scopes', () => {
   let files: WorkspaceRecentFile[] = []
-  for (let i = 0; i < 10; i++) files = rememberWorkspaceFile(files, file(`project-${i}`))
-  assert.equal(files.length, 8)
-  assert.equal(files[0]?.projectId, 'project-9')
+  for (let i = 0; i < 18; i++) files = rememberWorkspaceFile(files, file(`project-${i}`))
+  assert.equal(files.length, 16)
+  assert.equal(files[0]?.projectId, 'project-17')
   assert.equal(files.at(-1)?.projectId, 'project-2')
-  assert.equal(parseRecentWorkspaceFiles(JSON.stringify(Array.from({ length: 12 }, (_, i) => file(String(i))))).length, 8)
+  assert.equal(parseRecentWorkspaceFiles(JSON.stringify(Array.from({ length: 20 }, (_, i) => file(String(i))))).length, 16)
 })

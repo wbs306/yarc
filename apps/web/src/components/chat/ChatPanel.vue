@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount, h, toRaw, type FunctionalComponent } from 'vue'
 import { copyToClipboard } from '@/lib/clipboard'
 import { getChatRecovery, type ChatRecovery } from '@/lib/chat-recovery'
 import { useChatStore } from '@/stores/chat'
@@ -754,18 +754,13 @@ onBeforeUnmount(() => {
   cancelAnimationFrame(scrollRaf)
   messageResizeObserver?.disconnect()
 })
-const streamLayoutVersion = computed(() => (chatStore.messages || []).map((msg: any) => [
-  msg.id,
-  msg.content?.length || 0,
-  Array.isArray(msg.metadata?.segments) ? msg.metadata.segments.length : 0,
-  (msg.toolCalls || []).map((tool: any) => `${tool.id}:${tool.inputText?.length || 0}:${tool.result?.length || 0}`).join(','),
-].join(':')).join('|'))
-
+// Streamed content changes the list height, which the ResizeObserver above
+// already follows. (A signature string over every message and tool call used
+// to be rebuilt on each streamed frame just to trigger the same scroll.)
 watch(() => chatStore.messages?.length ?? 0, (newLen, oldLen) => {
   scheduleScroll()
   if (oldLen === 0 && newLen > 0) nextTick(scrollBottom)
 }, { flush: 'post' })
-watch(streamLayoutVersion, () => scheduleScroll(), { flush: 'post' })
 watch(() => chatStore.pendingPrompt, (p) => {
   if (p) { inputText.value = p; chatStore.pendingPrompt = ''; scheduleScroll() }
 })
@@ -1100,7 +1095,36 @@ const messageSegments = (msg: any) => {
 }
 
 const hasThinkingSegments = (msg: any) => messageSegments(msg).some((seg: any) => seg.type === 'thinking')
-const toolForSegment = (msg: any, seg: any) => (msg.toolCalls || []).find((tc: any) => tc.id === seg.toolCallId)
+// The template resolves a tool segment's call a dozen times per render, and
+// the panel re-renders on every streamed frame. Index each toolCalls array by
+// id instead of scanning it each time; the store only appends to these arrays
+// (or replaces them), so the length detects every change.
+const toolCallIndex = new WeakMap<object, { length: number; byId: Map<string, any> }>()
+const toolForSegment = (msg: any, seg: any) => {
+  const calls = msg.toolCalls
+  if (!calls?.length) return undefined
+  let index = toolCallIndex.get(calls)
+  if (!index || index.length !== calls.length) {
+    index = { length: calls.length, byId: new Map(calls.map((tc: any) => [tc.id, tc])) }
+    toolCallIndex.set(calls, index)
+  }
+  return index.byId.get(seg.toolCallId)
+}
+// Tool details (arguments and output can be large) are only rendered while
+// their card is open; collapsed cards cost a summary line per render.
+const openToolIds = ref(new Set<string>())
+const toolDetailsVisible = (tc: any) => !!tc && (isSubagentTool(tc) || chatStore.toolsExpanded || openToolIds.value.has(tc.id))
+const onToolSummaryClick = (tc: any, event: MouseEvent) => {
+  pauseAutoScroll()
+  // Render the content before the browser opens the card, not a frame later.
+  const details = (event.currentTarget as HTMLElement | null)?.parentElement as HTMLDetailsElement | null
+  if (tc && details && !details.open) openToolIds.value.add(tc.id)
+}
+const onToolToggle = (tc: any, event: Event) => {
+  if (!tc) return
+  if ((event.target as HTMLDetailsElement).open) openToolIds.value.add(tc.id)
+  else openToolIds.value.delete(tc.id)
+}
 const pendingToolQuestion = (tc: { id: string; name: string }) => tc.name === 'ask_user_question'
   ? chatStore.questionnaireForTool(tc.id)
   : undefined
@@ -1304,12 +1328,56 @@ const toolArgumentSummary = (tc?: ToolDisplayInput): string => {
       return toolArgumentText(input, 'path', 'file_path', 'command', 'query', 'url', 'name', 'action')
   }
 }
+// Pretty-printing large write/edit arguments on every render was a major cost
+// while streaming; cache the text per tool call until its input changes.
+// ── Streamed fields ──
+// Streaming rewrites a segment's text (and a tool's argument text) on every
+// display frame. If this panel's own render read those fields, each frame would
+// re-render the entire conversation, which grows with its length. These tiny
+// components read the streamed fields themselves, so only they re-render.
+type StreamedSegment = { text?: string }
+const SegmentMarkdown: FunctionalComponent<{ segment: StreamedSegment; resolveFileReference?: (path: string) => Promise<string | null> }> = (segmentProps) =>
+  h(MarkdownContent, {
+    content: segmentProps.segment.text || '',
+    // Incremental: only the growing last block is re-rendered; earlier
+    // paragraphs, formulas and the reader's text selection keep their DOM.
+    incremental: true,
+    fileReferences: true,
+    resolveFileReference: segmentProps.resolveFileReference,
+    onOpenFile: (path: string) => emit('openFile', path),
+  })
+const SegmentRawText: FunctionalComponent<{ segment: StreamedSegment }> = segmentProps => segmentProps.segment.text || ''
+const ToolArgumentPreview: FunctionalComponent<{ tool: any }> = ({ tool }) => {
+  const summary = toolArgumentSummary(tool)
+  return h('span', { class: ['tool-argument-preview', { pending: !summary }], title: summary },
+    summary || (tool?.inputText ? '正在接收参数…' : '展开查看详情'))
+}
+const ToolInputProgress: FunctionalComponent<{ tool: any }> = ({ tool }) => tool?.inputText
+  ? h('span', { class: 'tool-progress', title: '正在生成参数；token 数量为估算值' }, formatToolInputTokens(tool))
+  : null
+// Declared props normalize kebab-case attributes; class falls through to the root.
+SegmentMarkdown.props = ['segment', 'resolveFileReference']
+SegmentRawText.props = ['segment']
+ToolArgumentPreview.props = ['tool']
+ToolInputProgress.props = ['tool']
+// Read untracked for the same reason. The actions row refreshes on the next
+// structural update (a tool call, the end of the stream).
+const messageHasText = (msg: any) => !!toRaw(msg).content?.trim()
+
+const toolInputDisplayCache = new WeakMap<object, { input: unknown; text: string }>()
 const toolInputDisplay = (tc?: ToolDisplayInput): string => {
   if (tc?.inputText) return tc.inputText
-  if (typeof tc?.input === 'string') {
-    try { return JSON.stringify(JSON.parse(tc.input), null, 2) } catch { return tc.input }
+  if (!tc) return '{}'
+  const cached = toolInputDisplayCache.get(tc)
+  if (cached && cached.input === tc.input) return cached.text
+  let text: string
+  if (typeof tc.input === 'string') {
+    try { text = JSON.stringify(JSON.parse(tc.input), null, 2) } catch { text = tc.input }
+  } else {
+    text = JSON.stringify(tc.input ?? {}, null, 2)
   }
-  return JSON.stringify(tc?.input ?? {}, null, 2)
+  toolInputDisplayCache.set(tc, { input: tc.input, text })
+  return text
 }
 
 const formatToolName = (tc: ToolDisplayInput | undefined): string => {
@@ -1469,6 +1537,8 @@ const contextUsageTitle = computed(() => {
         <div v-if="contextUsageLabel" class="session-state">
           <span class="state-context" :title="contextUsageTitle">CTX {{ contextUsageLabel }}</span>
         </div>
+        <!-- Host-provided controls (e.g. the chat position menu). -->
+        <slot name="header-actions" />
         <button class="tb-btn" @click="createConversation()" title="新对话"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
         <button class="tb-btn" @click="emit('close')" title="关闭"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg></button>
       </div>
@@ -1489,7 +1559,12 @@ const contextUsageTitle = computed(() => {
     </template>
     <div ref="container" class="chat-messages" @scroll="onScroll" @wheel.passive="onMessagesWheel" @touchstart.passive="pauseAutoScroll" @keydown="onMessagesKeydown">
     <div ref="messageList" class="chat-message-list">
-      <div v-if="!chatStore.messages?.length" class="chat-empty">
+      <div v-if="!chatStore.messages?.length && chatStore.historyLoading" class="chat-history-loading" role="status" aria-label="正在加载对话">
+        <span class="chat-skeleton user" />
+        <span class="chat-skeleton" />
+        <span class="chat-skeleton short" />
+      </div>
+      <div v-else-if="!chatStore.messages?.length" class="chat-empty">
         <svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" class="empty-icon"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>
         <p>开始新对话</p>
       </div>
@@ -1511,7 +1586,7 @@ const contextUsageTitle = computed(() => {
             <div v-if="msg.metadata.context.selectedText">选中: "{{ msg.metadata.context.selectedText }}"</div>
           </template>
         </div>
-        <details v-if="msg.metadata?.thinking && !hasThinkingSegments(msg)" class="msg-thinking"><summary>💭 {{ chatStore.uiWorking.hiddenThinkingLabel || '思考记录' }}</summary><div>{{ msg.metadata.thinking }}</div></details>
+        <details v-if="!hasThinkingSegments(msg) && msg.metadata?.thinking" class="msg-thinking"><summary>💭 {{ chatStore.uiWorking.hiddenThinkingLabel || '思考记录' }}</summary><div>{{ msg.metadata.thinking }}</div></details>
 
         <!-- Compaction summary -->
         <details v-if="msg.metadata?.isCompaction" class="msg-compaction">
@@ -1535,20 +1610,16 @@ const contextUsageTitle = computed(() => {
         <template v-for="(seg, i) in messageSegments(msg)" :key="`${msg.id}-${i}`">
           <details v-if="seg.type === 'thinking'" class="msg-thinking">
             <summary @click="pauseAutoScroll">💭 {{ chatStore.uiWorking.hiddenThinkingLabel || '思考记录' }}</summary>
-            <div>{{ seg.text || '' }}</div>
+            <div><SegmentRawText :segment="seg" /></div>
           </details>
-          <details v-else-if="seg.type === 'tool' && toolForSegment(msg, seg)" class="msg-tool" :class="{ subagent: isSubagentTool(toolForSegment(msg, seg)) }" :open="isSubagentTool(toolForSegment(msg, seg)) || chatStore.toolsExpanded">
-            <summary class="tool-summary" @click="pauseAutoScroll">
+          <details v-else-if="seg.type === 'tool' && toolForSegment(msg, seg)" class="msg-tool" :class="{ subagent: isSubagentTool(toolForSegment(msg, seg)) }" :open="isSubagentTool(toolForSegment(msg, seg)) || chatStore.toolsExpanded" @toggle="onToolToggle(toolForSegment(msg, seg), $event)">
+            <summary class="tool-summary" @click="onToolSummaryClick(toolForSegment(msg, seg), $event)">
               <svg class="tool-chevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 5 7 7-7 7" /></svg>
               <span class="tool-heading">
                 <span class="tool-name" :title="formatToolName(toolForSegment(msg, seg))">{{ formatToolName(toolForSegment(msg, seg)) }}</span>
-                <span
-                  class="tool-argument-preview"
-                  :class="{ pending: !toolArgumentSummary(toolForSegment(msg, seg)) }"
-                  :title="toolArgumentSummary(toolForSegment(msg, seg))"
-                >{{ toolArgumentSummary(toolForSegment(msg, seg)) || (toolForSegment(msg, seg)?.inputText ? '正在接收参数…' : '展开查看详情') }}</span>
+                <ToolArgumentPreview :tool="toolForSegment(msg, seg)" />
               </span>
-              <span v-if="toolForSegment(msg, seg)?.inputText" class="tool-progress" title="正在生成参数；token 数量为估算值">{{ formatToolInputTokens(toolForSegment(msg, seg)) }}</span>
+              <ToolInputProgress :tool="toolForSegment(msg, seg)" />
               <button
                 v-if="pendingToolQuestion(toolForSegment(msg, seg))"
                 type="button"
@@ -1567,7 +1638,8 @@ const contextUsageTitle = computed(() => {
                 <span>查看搜索结果</span>
               </button>
             </summary>
-            <template v-if="isSubagentTool(toolForSegment(msg, seg))">
+            <template v-if="!toolDetailsVisible(toolForSegment(msg, seg))" />
+            <template v-else-if="isSubagentTool(toolForSegment(msg, seg))">
               <div class="subagent-card">
                 <div class="subagent-meta">
                   <span class="subagent-mode">{{ subagentMode(toolForSegment(msg, seg)) }}</span>
@@ -1608,7 +1680,7 @@ const contextUsageTitle = computed(() => {
           <MarkdownContent v-else-if="seg.type === 'error'" class="msg-body error" :content="seg.text || ''" file-references :resolve-file-reference="props.resolveFileReference" @open-file="emit('openFile', $event)" />
           <MarkdownContent v-else-if="seg.type === 'compaction'" class="msg-body compaction" :content="seg.text || ''" file-references :resolve-file-reference="props.resolveFileReference" @open-file="emit('openFile', $event)" />
           <MarkdownContent v-else-if="seg.type === 'branch_summary'" class="msg-body compaction" :content="seg.text || ''" file-references :resolve-file-reference="props.resolveFileReference" @open-file="emit('openFile', $event)" />
-          <MarkdownContent v-else class="msg-body" :class="{ placeholder: isPlaceholderSegment(seg) }" :content="seg.text || ''" file-references :resolve-file-reference="props.resolveFileReference" @open-file="emit('openFile', $event)" />
+          <SegmentMarkdown v-else class="msg-body" :class="{ placeholder: isPlaceholderSegment(seg) }" :segment="seg" :resolve-file-reference="props.resolveFileReference" />
         </template>
 
         <div v-if="msg.metadata?.citations?.length" class="msg-cites">
@@ -1633,12 +1705,12 @@ const contextUsageTitle = computed(() => {
           </span>
         </div>
         <!-- Assistant actions: copy + failed-turn recovery -->
-        <div v-else-if="msg.role === 'assistant' && (msg.content?.trim() || recoveryForMessage(msg.id))" class="msg-actions">
-          <button v-if="msg.content?.trim()" class="msg-action-btn" @click="copyMessage(msg)" title="复制">
+        <div v-else-if="msg.role === 'assistant' && (messageHasText(msg) || recoveryForMessage(msg.id))" class="msg-actions">
+          <button v-if="messageHasText(msg)" class="msg-action-btn" @click="copyMessage(msg)" title="复制">
             <svg v-if="copiedMsgId !== msg.id" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/></svg>
             <svg v-else width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#22c55e" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
           </button>
-          <time v-if="msg.content?.trim() && formatMessageTime(msg.createdAt)" class="msg-time" :datetime="msg.createdAt">{{ formatMessageTime(msg.createdAt) }}</time>
+          <time v-if="messageHasText(msg) && formatMessageTime(msg.createdAt)" class="msg-time" :datetime="msg.createdAt">{{ formatMessageTime(msg.createdAt) }}</time>
           <button
             v-if="recoveryForMessage(msg.id)"
             class="msg-recovery-btn"
@@ -1852,6 +1924,38 @@ const contextUsageTitle = computed(() => {
 .chat-empty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 8px; color: var(--color-text-muted); }
 .chat-empty .empty-icon { opacity: 0.4; }
 .chat-empty p { font-size: 14px; color: var(--color-text-secondary); }
+/* Conversation history skeleton. Fades in late so fast loads never flash it. */
+.chat-history-loading {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 6px 2px;
+  opacity: 0;
+  animation: chat-skeleton-in 200ms ease 160ms forwards;
+}
+.chat-skeleton {
+  display: block;
+  width: 78%;
+  height: 46px;
+  border-radius: var(--radius) var(--radius) var(--radius) 4px;
+  background: linear-gradient(90deg,
+    color-mix(in srgb, var(--color-text) 6%, transparent) 0%,
+    color-mix(in srgb, var(--color-text) 11%, transparent) 50%,
+    color-mix(in srgb, var(--color-text) 6%, transparent) 100%);
+  background-size: 200% 100%;
+  animation: chat-skeleton-shimmer 1.3s ease-in-out infinite;
+}
+.chat-skeleton.user { align-self: flex-end; width: 46%; height: 34px; border-radius: var(--radius) var(--radius) 4px var(--radius); }
+.chat-skeleton.short { width: 52%; }
+@keyframes chat-skeleton-in { to { opacity: 1; } }
+@keyframes chat-skeleton-shimmer {
+  from { background-position: 100% 0; }
+  to { background-position: -100% 0; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .chat-history-loading { animation: none; opacity: 1; }
+  .chat-skeleton { animation: none; }
+}
 .msg { width: 88%; max-width: 88%; position: relative; min-width: 0; }
 .msg-time { color: var(--color-text-muted); font-size: 11px; opacity: 0; transition: opacity 0.15s; }
 .msg:hover .msg-time, .msg:focus-within .msg-time { opacity: 1; }

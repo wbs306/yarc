@@ -5,6 +5,7 @@ import {
   fileTabHints,
   fileTabKey,
   paperTabKey,
+  parseFileTabKey,
   parseTabOrder,
   pickTabAfterClose,
   projectBadge,
@@ -73,4 +74,13 @@ test('a malformed persisted tab order is ignored', () => {
   assert.deepEqual(parseTabOrder('not json'), [])
   assert.deepEqual(parseTabOrder('{"a":1}'), [])
   assert.deepEqual(parseTabOrder('["a",1,null,"b"]'), ['a', 'b'])
+})
+
+test('file tab keys round-trip their workspace identity', () => {
+  for (const projectId of [null, 'project-1']) {
+    assert.deepEqual(parseFileTabKey(fileTabKey(file(projectId, 'dir/a "b".md'))), { projectId, path: 'dir/a "b".md' })
+  }
+  for (const key of [LIBRARY_TAB_KEY, paperTabKey('p'), 'file:not json', 'file:[1,"a"]', 'file:[null]']) {
+    assert.equal(parseFileTabKey(key), null)
+  }
 })

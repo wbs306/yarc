@@ -7,7 +7,8 @@ export type WorkspaceRecentFile = FileNode & {
 
 // Legacy entries do not identify their workspace and cannot be safely migrated.
 export const WORKSPACE_RECENT_FILES_KEY = 'yarc_recent_workspace_files_v2'
-export const WORKSPACE_RECENT_FILES_LIMIT = 8
+// Open file tabs. Heavy PDF/LaTeX previews keep their own, lower cap.
+export const WORKSPACE_RECENT_FILES_LIMIT = 16
 
 export const workspaceFileKey = (file: Pick<WorkspaceRecentFile, 'projectId' | 'path'>) =>
   JSON.stringify([file.projectId, file.path])

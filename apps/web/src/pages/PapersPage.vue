@@ -28,6 +28,7 @@ import {
   fileTabHints,
   fileTabKey,
   paperTabKey,
+  parseFileTabKey,
   parseTabOrder,
   pickTabAfterClose,
   projectBadge,
@@ -36,6 +37,12 @@ import {
   type WorkbenchTab,
 } from '@/lib/workbench-tabs'
 import { confirm, confirmChoice } from '@/composables/useConfirm'
+import { forgetEditorDocuments } from '@/lib/editor-state-cache'
+import { findWorkspaceNode, mergeWorkspaceTree, replaceWorkspaceDirectoryChildren, workspaceParentPath, workspaceRefreshTarget } from '@/lib/workspace-tree'
+import { clampSplitRatio, parseStoredSplitRatio, splitRatioFromPointer, splitRatioFromSizes } from '@/lib/split-layout'
+import { activeRailItem, parseSidebarWidths, sidebarWidthKey, SIDEBAR_WIDTHS_STORAGE_KEY, type RailItemId } from '@/lib/app-rail'
+import { chatContextFor, effectiveChatForm, type ChatContext, type ChatForm } from '@/lib/chat-form'
+import { animateLayout } from '@/lib/view-transition'
 import { usePrefsStore } from '@/stores/prefs'
 import { useProjectsStore } from '@/stores/projects'
 import type {
@@ -50,6 +57,8 @@ import type {
 } from '@yarc/shared'
 
 import FileTree from '@/components/files/FileTree.vue'
+import QuickOpen, { type QuickOpenItem, type QuickOpenMode } from '@/components/files/QuickOpen.vue'
+import FileFilter from '@/components/files/FileFilter.vue'
 import TopSearchBar from '@/components/search/TopSearchBar.vue'
 import JournalRankingBadge from '@/components/rankings/JournalRankingBadge.vue'
 import Modal from '@/components/ui/Modal.vue'
@@ -58,6 +67,7 @@ import Select from '@/components/ui/Select.vue'
 import SortControl, { type SortOption } from '@/components/ui/SortControl.vue'
 import ProjectNavigation from '@/components/projects/ProjectNavigation.vue'
 import WorkbenchTabs from '@/components/layout/WorkbenchTabs.vue'
+import AppRail, { type AppRailItem } from '@/components/layout/AppRail.vue'
 import ToolIcon from '@/components/ui/ToolIcon.vue'
 
 const ChatPanel = defineAsyncComponent(() => import('@/components/chat/ChatPanel.vue'))
@@ -89,7 +99,7 @@ const prefs = usePrefsStore()
 const projectsStore = useProjectsStore()
 
 const sidebarOpen = ref(true)
-const chatOpen = ref(true)
+// chatOpen / chatForm are defined with the rail (they depend on the view).
 const mobileSidebar = ref(false)
 const mobileChat = ref(false)
 const showUpload = ref(false)
@@ -103,13 +113,14 @@ const showConfirm = (message: string, danger = false): Promise<boolean> =>
 const isMobile = ref(window.innerWidth < 768)
 const PANEL_MAX_VIEWPORT_RATIO = 0.4
 const SIDEBAR_MIN_WIDTH = 240
+// Mounted PDF readers and LaTeX build previews are heavy; keep fewer of them
+// alive than there are file tabs.
+const WORKSPACE_PREVIEW_RETAIN_LIMIT = 8
 const CHAT_MIN_WIDTH = 300
 const getPanelMaxWidth = (minWidth: number) => Math.max(minWidth, Math.floor(window.innerWidth * PANEL_MAX_VIEWPORT_RATIO))
 const clampPanelWidth = (width: number, minWidth: number) => Math.min(getPanelMaxWidth(minWidth), Math.max(minWidth, width))
 const sidebarWidth = ref(300)
 const chatWidth = ref(380)
-const sidebarPanelWidth = computed(() => (sidebarOpen.value ? sidebarWidth.value : 0))
-const chatPanelWidth = computed(() => (chatOpen.value ? chatWidth.value : 0))
 
 type PersistedLibraryView =
   | { kind: 'category'; id: string | null }
@@ -294,7 +305,8 @@ const workspaceFilesLoaded = ref(false)
 const workspaceDirectoryLoading = ref<Set<string>>(new Set())
 const workspaceDirectoryLoads = new Map<string, Promise<boolean>>()
 let workspaceFilesRefreshTimer: number | null = null
-let workspaceFilesRefreshPath: string | undefined
+const workspaceFilesRefreshPaths = new Set<string>()
+let workspaceFilesRefreshAll = false
 let workspaceFilesStale = false
 let workspaceLoadGeneration = 0
 let workspaceFilesRequestController: AbortController | null = null
@@ -355,6 +367,23 @@ const workspaceCanEdit = computed(() => selectedWorkspaceFile.value?.type === 'f
   && !!currentLiveClient.value
   && !currentLiveClient.value.offline.value)
 const workspaceIsOfflineCopy = computed(() => !!currentLiveClient.value?.offline.value)
+// A live (Y.Text) editor reads its document from the binding. Keeping the page
+// template independent of the per-keystroke content means typing re-renders
+// only the editor, not this whole page.
+const workspaceEditorValue = computed(() => (currentLiveClient.value ? '' : workspaceContent.value))
+const workspaceEditorDocKey = computed(() => fileTabKey({ projectId: currentWorkspaceProjectId.value, path: selectedWorkspacePath.value }))
+// One glanceable save state for the status bar.
+const workspaceSaveState = computed<{ tone: 'ok' | 'pending' | 'busy' | 'warn' | 'muted'; label: string; title: string }>(() => {
+  const live = currentLiveClient.value
+  if (workspaceContentLoading.value) return { tone: 'busy', label: '打开中', title: '正在连接实时文件' }
+  if (!live) return { tone: 'muted', label: '只读', title: '当前文件不可编辑' }
+  if (live.conflict.value) return { tone: 'warn', label: '有冲突', title: live.error.value || '文件存在外部修改或未同步草稿' }
+  if (live.offline.value) return { tone: 'muted', label: '离线副本', title: '离线期间仅可阅读，恢复连接后自动刷新' }
+  if (selectedWorkspaceFile.value?.readonly) return { tone: 'muted', label: '只读', title: '受保护的文件不可编辑' }
+  if (live.saving.value || workspaceSaving.value) return { tone: 'busy', label: '保存中', title: '正在写入磁盘' }
+  if (live.dirty.value) return { tone: 'pending', label: '自动保存', title: '修改会自动同步；Ctrl+S 立即写盘' }
+  return { tone: 'ok', label: '已保存', title: '所有修改都已写入磁盘' }
+})
 const workspaceOfflineCachedAt = computed(() => {
   const cachedAt = currentLiveClient.value?.cachedAt.value
   return cachedAt ? new Date(cachedAt).toLocaleString() : ''
@@ -461,6 +490,10 @@ const workspaceIsHtml = computed(() => workspaceLanguage.value === 'html')
 const htmlPreviewOpen = ref(false)
 const htmlPreviewVisible = computed(() => workspaceIsHtml.value && htmlPreviewOpen.value)
 const workspaceIsMarkdown = computed(() => workspaceLanguage.value === 'markdown')
+// Prose sources get their own font size and a bounded line length.
+const workspaceIsProse = computed(() => workspaceIsMarkdown.value || workspaceIsLatex.value || workspaceLanguage.value === 'latex')
+const workspaceEditorFontSize = computed(() => workspaceIsProse.value ? theme.editor.proseFontSize : theme.editor.fontSize)
+const workspaceEditorMaxLineWidth = computed(() => workspaceIsProse.value ? theme.editor.proseMaxLineWidth : 0)
 const markdownViewMode = ref<MarkdownViewMode>('edit')
 const markdownPreviewRef = ref<HTMLElement | null>(null)
 const workspaceEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null)
@@ -482,8 +515,19 @@ const markdownSplitRatio = ref(50)
 const defaultMarkdownSplitEditorOnLeft = () => prefs.markdownSplitEditorPosition === 'left'
 const markdownSplitEditorOnLeft = ref(defaultMarkdownSplitEditorOnLeft())
 const markdownSplitResizeActive = ref(false)
-const latexSplitRatio = ref(50)
+// null = automatic: the editor pane takes the width its line limit needs and
+// the PDF gets the rest. Dragging the divider stores a ratio (double-click
+// the divider to return to automatic sizing).
+const LATEX_SPLIT_RATIO_STORAGE_KEY = 'yarc-latex-split-ratio'
+const latexSplitRatio = ref<number | null>(parseStoredSplitRatio(localStorage.getItem(LATEX_SPLIT_RATIO_STORAGE_KEY)))
 const latexSplitResizeActive = ref(false)
+const latexSplitEditorFirst = computed(() => prefs.latexSplitEditorPosition !== 'right')
+watch(latexSplitRatio, (ratio) => {
+  try {
+    if (ratio === null) localStorage.removeItem(LATEX_SPLIT_RATIO_STORAGE_KEY)
+    else localStorage.setItem(LATEX_SPLIT_RATIO_STORAGE_KEY, String(Math.round(ratio * 10) / 10))
+  } catch { /* storage is optional */ }
+})
 const pendingMarkdownScroll = new Map<MarkdownScrollPane, number>()
 let markdownScrollRestoreTimer: number | null = null
 let markdownPreviewContentTimer: number | null = null
@@ -496,10 +540,12 @@ const markdownSplitLayoutStyle = computed<Record<string, string>>(() => ({
   '--markdown-editor-flex': String(markdownSplitRatio.value),
   '--markdown-preview-flex': String(100 - markdownSplitRatio.value),
 }))
-const latexSplitLayoutStyle = computed<Record<string, string>>(() => ({
-  '--latex-editor-flex': String(latexSplitRatio.value),
-  '--latex-preview-flex': String(100 - latexSplitRatio.value),
-}))
+const latexSplitLayoutStyle = computed<Record<string, string> | undefined>(() => latexSplitRatio.value === null
+  ? undefined
+  : {
+      '--latex-editor-flex': String(latexSplitRatio.value),
+      '--latex-preview-flex': String(100 - latexSplitRatio.value),
+    })
 
 const clampMarkdownScrollLine = (line: number) => Math.min(markdownLineCount.value, Math.max(1, Math.round(line)))
 const clampMarkdownSplitRatio = (ratio: number) => Math.min(80, Math.max(20, ratio))
@@ -727,7 +773,6 @@ const adjustMarkdownSplitRatio = (delta: number) => {
   markdownSplitRatio.value = clampMarkdownSplitRatio(markdownSplitRatio.value + editorDelta)
 }
 
-const clampLatexSplitRatio = (ratio: number) => Math.min(80, Math.max(20, ratio))
 const updateLatexSplitRatioFromPointer = (event: PointerEvent) => {
   const layout = markdownSplitLayoutRef.value
   if (!layout) return
@@ -736,12 +781,83 @@ const updateLatexSplitRatioFromPointer = (event: PointerEvent) => {
   const dividerSize = latexSplitDividerRef.value
     ? (isVertical ? latexSplitDividerRef.value.offsetHeight : latexSplitDividerRef.value.offsetWidth)
     : 10
-  const totalSize = Math.max(1, (isVertical ? rect.height : rect.width) - dividerSize)
-  const pointerPosition = isVertical
-    ? event.clientY - rect.top - dividerSize / 2
-    : event.clientX - rect.left - dividerSize / 2
-  const editorSize = Math.min(totalSize, Math.max(0, pointerPosition))
-  latexSplitRatio.value = clampLatexSplitRatio(editorSize / totalSize * 100)
+  latexSplitRatio.value = splitRatioFromPointer({
+    pointer: isVertical ? event.clientY : event.clientX,
+    start: isVertical ? rect.top : rect.left,
+    size: isVertical ? rect.height : rect.width,
+    dividerSize,
+    editorFirst: latexSplitEditorFirst.value,
+  })
+}
+
+/** The ratio currently on screen, also while sizing automatically. */
+const currentLatexSplitRatio = () => {
+  if (latexSplitRatio.value !== null) return latexSplitRatio.value
+  const layout = markdownSplitLayoutRef.value
+  const editor = layout?.querySelector<HTMLElement>(':scope > .workspace-code-editor')
+  const preview = layout?.querySelector<HTMLElement>(':scope > .workspace-latex-preview-pane')
+  if (!editor || !preview) return 50
+  const vertical = markdownSplitIsVertical()
+  return splitRatioFromSizes(
+    vertical ? editor.offsetHeight : editor.offsetWidth,
+    vertical ? preview.offsetHeight : preview.offsetWidth,
+  )
+}
+
+const resetLatexSplitRatio = () => {
+  latexSplitRatio.value = null
+}
+
+// ── LaTeX layout menu: split / editor only / PDF only, plus focus mode ──
+const latexPdfOnly = ref(false)
+const latexLayoutMenuOpen = ref(false)
+const latexView = computed<'split' | 'editor' | 'pdf'>(() => !latexBuildVisible.value ? 'editor' : latexPdfOnly.value ? 'pdf' : 'split')
+watch(latexBuildVisible, (visible) => { if (!visible) latexPdfOnly.value = false })
+const setLatexView = (view: 'split' | 'editor' | 'pdf') => {
+  latexLayoutMenuOpen.value = false
+  return animateLayout(async () => {
+    if (view === 'editor') {
+      latexBuildVisible.value = false
+      return
+    }
+    latexPdfOnly.value = view === 'pdf'
+    // Opens the last PDF, or compiles when there is none yet.
+    if (!latexBuildVisible.value) await toggleLatexBuild()
+  })
+}
+
+// Focus mode hides the side panel and the chat; leaving restores both.
+const focusMode = ref(false)
+let focusModeRestore: { sidebar: boolean; chat: boolean } | null = null
+const toggleFocusMode = () => {
+  latexLayoutMenuOpen.value = false
+  return animateLayout(applyFocusModeToggle, 'focus')
+}
+const applyFocusModeToggle = () => {
+  if (focusMode.value) {
+    focusMode.value = false
+    if (focusModeRestore) {
+      sidebarOpen.value = focusModeRestore.sidebar
+      chatOpen.value = focusModeRestore.chat
+    }
+    focusModeRestore = null
+    return
+  }
+  focusModeRestore = { sidebar: sidebarOpen.value, chat: chatOpen.value }
+  focusMode.value = true
+  sidebarOpen.value = false
+  chatOpen.value = false
+}
+// Opening either panel by hand ends focus mode without restoring.
+watch(sidebarOpen, (open) => {
+  if (open && focusMode.value) {
+    focusMode.value = false
+    focusModeRestore = null
+  }
+})
+
+const swapLatexSplitPanes = () => {
+  prefs.latexSplitEditorPosition = latexSplitEditorFirst.value ? 'right' : 'left'
 }
 
 const startLatexSplitResize = (event: PointerEvent) => {
@@ -762,8 +878,10 @@ const endLatexSplitResize = (event: PointerEvent) => {
   if (divider.hasPointerCapture(event.pointerId)) divider.releasePointerCapture(event.pointerId)
 }
 
+/** Arrow keys move the divider; delta is along the axis, not editor share. */
 const adjustLatexSplitRatio = (delta: number) => {
-  latexSplitRatio.value = clampLatexSplitRatio(latexSplitRatio.value + delta)
+  const editorDelta = latexSplitEditorFirst.value ? delta : -delta
+  latexSplitRatio.value = clampSplitRatio(currentLatexSplitRatio() + editorDelta)
 }
 
 const swapMarkdownSplitPanes = () => {
@@ -1000,7 +1118,20 @@ const touchWorkspaceFile = (node: FileNode) => {
   persistRecentWorkspaceFiles()
 }
 
+// Deleted or moved files must not resurrect their old editor state (undo
+// history) if a new file later appears at the same path.
+const forgetWorkspaceEditorStates = (projectId: string | null, path: string) => {
+  const affected = (key: string) => {
+    const file = parseFileTabKey(key)
+    return !!file && file.projectId === projectId && (file.path === path || file.path.startsWith(`${path}/`))
+  }
+  forgetEditorDocuments(affected)
+  // An unmounting editor stashes its document once more; drop that too.
+  void nextTick(() => forgetEditorDocuments(affected))
+}
+
 const removeRecentWorkspacePath = (path: string) => {
+  forgetWorkspaceEditorStates(currentWorkspaceProjectId.value, path)
   for (const liveClient of Array.from(liveFiles.clients.values())) {
     if (liveClient.path === path || liveClient.path.startsWith(`${path}/`)) liveClient.close()
   }
@@ -1042,7 +1173,7 @@ const snapshotCurrentWorkspaceTab = () => {
     htmlPreviewOpen: htmlPreviewVisible.value,
     lastAccessedAt: Date.now(),
   }
-  openWorkspaceTabs.value = [tab, ...openWorkspaceTabs.value.filter((item) => item.file.path !== file.path)].slice(0, 8)
+  openWorkspaceTabs.value = [tab, ...openWorkspaceTabs.value.filter((item) => item.file.path !== file.path)].slice(0, WORKSPACE_RECENT_FILES_LIMIT)
 }
 
 const restoreWorkspaceTab = (tab: WorkspaceFileTab, node: FileNode) => {
@@ -1208,37 +1339,6 @@ const openSettingsSection = (section: string) => {
   void router.push({ name: 'settings', query: { section } }).catch(() => {})
 }
 
-const findWorkspaceNode = (nodes: FileNode[], path: string): FileNode | null => {
-  for (const node of nodes) {
-    if (node.path === path) return node
-    if (node.children) {
-      const child = findWorkspaceNode(node.children, path)
-      if (child) return child
-    }
-  }
-  return null
-}
-
-const replaceWorkspaceDirectoryChildren = (nodes: FileNode[], path: string, children: FileNode[]): FileNode[] => nodes.map(node => {
-  if (node.path === path && node.type === 'directory') return { ...node, children }
-  if (!node.children?.length) return node
-  return { ...node, children: replaceWorkspaceDirectoryChildren(node.children, path, children) }
-})
-
-const mergeWorkspaceTree = (fresh: FileNode[], previous: FileNode[]): FileNode[] => {
-  const previousByPath = new Map(previous.map(node => [node.path, node]))
-  return fresh.map(node => {
-    const previousNode = previousByPath.get(node.path)
-    if (node.type === 'directory'
-      && previousNode?.type === 'directory'
-      && previousNode.children !== undefined
-      && node.children === undefined) {
-      return { ...node, children: previousNode.children }
-    }
-    return node
-  })
-}
-
 const setWorkspaceDirectoryLoading = (path: string, loading: boolean) => {
   const next = new Set(workspaceDirectoryLoading.value)
   if (loading) next.add(path)
@@ -1386,7 +1486,8 @@ const resetWorkspaceScope = () => {
   workspaceFilesRequestController = null
   workspaceDirectoryLoads.clear()
   workspaceDirectoryLoading.value = new Set()
-  workspaceFilesRefreshPath = undefined
+  workspaceFilesRefreshPaths.clear()
+  workspaceFilesRefreshAll = false
   if (workspaceFilesRefreshTimer !== null) {
     window.clearTimeout(workspaceFilesRefreshTimer)
     workspaceFilesRefreshTimer = null
@@ -1413,12 +1514,6 @@ const resetWorkspaceScope = () => {
   projectHistoryCompareLoading.value = false
   clearWorkspaceEditor()
   // Reset only in-memory state; keep each workspace's active file for reload.
-}
-
-const workspaceParentPath = (path: string) => {
-  const parts = path.split('/').filter(Boolean)
-  parts.pop()
-  return parts.join('/')
 }
 
 const joinWorkspacePath = (...parts: Array<string | undefined | null>) =>
@@ -1753,6 +1848,7 @@ const prepareWorkspaceSwitch = async () => {
   return true
 }
 
+let workspaceSelectGeneration = 0
 const selectWorkspaceFile = async (node: FileNode) => {
   // Folder clicks are handled by FileTree expansion only. Keep the current editor
   // (or the default empty page) unchanged instead of replacing it with a folder panel.
@@ -1810,25 +1906,37 @@ const selectWorkspaceFile = async (node: FileNode) => {
     return
   }
 
+  // The editor keeps showing the previous document (suspended) until this
+  // file's live client is ready, then swaps to its cached state in place.
+  const generation = ++workspaceSelectGeneration
   workspaceContentLoading.value = true
   currentLiveClient.value = null
   try {
     const client = await liveFiles.open(node.path)
+    // A newer selection owns the editor now; do not bind this client to it.
+    if (generation !== workspaceSelectGeneration) return
     currentLiveClient.value = client
     workspaceContent.value = client.content.value
     workspaceSavedContent.value = client.content.value
     workspaceLanguage.value = client.language.value
     workspaceModified.value = client.modified.value
-    // Let the loading branch unmount the previous editor before snapshotting the
-    // new tab; otherwise its scroll position could leak into this file.
+    workspaceContentLoading.value = false
+    // Let the editor swap to this file before snapshotting the new tab;
+    // otherwise the previous file's scroll position could leak into it.
     await nextTick()
+    if (generation !== workspaceSelectGeneration) return
     snapshotCurrentWorkspaceTab()
   } catch (err) {
+    if (generation !== workspaceSelectGeneration) return
     clearWorkspaceEditor()
     filesError.value = (err as Error).message || '读取文件失败'
   } finally {
-    workspaceContentLoading.value = false
-    void nextTick(() => restoreMarkdownScrollPosition(markdownScrollLine.value))
+    if (generation === workspaceSelectGeneration) {
+      workspaceContentLoading.value = false
+      // The editor restores its own exact scroll position; only a visible
+      // Markdown preview still has to be brought to the remembered line.
+      if (markdownPreviewVisible.value) void nextTick(() => restoreMarkdownScrollPosition(markdownScrollLine.value))
+    }
   }
 }
 
@@ -2010,6 +2118,8 @@ const onWorkspaceEditorCursor = (line: number, column: number) => {
 type LatexSourcePosition = { file: string; line?: number; column?: number }
 
 const openLatexSourcePosition = async (position: LatexSourcePosition) => {
+  // Jumping to the source needs the editor on screen.
+  latexPdfOnly.value = false
   const entryPath = latexEntryPath.value
   const projectId = currentWorkspaceProjectId.value
   const buildId = latexBuildId
@@ -2280,23 +2390,62 @@ const downloadWorkspaceFile = (node: FileNode) => {
   a.remove()
 }
 
+// Write pending live edits under `path` to disk before it is renamed or moved;
+// closing those clients afterwards must not drop unsaved text.
+const flushLiveFilesUnder = async (path: string) => {
+  for (const client of Array.from(liveFiles.clients.values())) {
+    if (client.path !== path && !client.path.startsWith(`${path}/`)) continue
+    if (client.offline.value) continue
+    if (client.dirty.value || client.saving.value) await client.flush().catch(() => undefined)
+    if (client.conflict.value || client.dirty.value) return false
+  }
+  return true
+}
+
+// Shared by rename and move. The open file follows its new path only when it
+// was the renamed/moved item or inside it; otherwise the editor stays put.
+const relocateWorkspaceNode = async (node: FileNode, targetPath: string, failureMessage: string) => {
+  const selectedBefore = selectedWorkspacePath.value
+  const selectedInside = selectedBefore === node.path || selectedBefore.startsWith(`${node.path}/`)
+  if (selectedInside && workspaceDirty.value && !(await prepareWorkspaceSwitch())) return
+  if (!(await flushLiveFilesUnder(node.path))) {
+    filesError.value = '请先保存或处理该位置下文件的冲突，再重命名或移动'
+    return
+  }
+
+  filesError.value = ''
+  try {
+    const sourceParentPath = workspaceParentPath(node.path)
+    const targetParentPath = workspaceParentPath(targetPath)
+    const res = await api.renamePath(node.path, targetPath)
+    removeRecentWorkspacePath(node.path)
+    await refreshWorkspaceDirectory(sourceParentPath)
+    if (targetParentPath !== sourceParentPath) await refreshWorkspaceDirectory(targetParentPath)
+    if (!selectedInside) return
+
+    const nextSelectedPath = selectedBefore === node.path
+      ? res.file.path
+      : joinWorkspacePath(res.file.path, selectedBefore.slice(node.path.length + 1))
+    const movedSelectedNode = await ensureWorkspaceNodeLoaded(nextSelectedPath)
+    selectedWorkspaceFile.value = null
+    localStorage.removeItem(workspaceFileStorageKey.value)
+    clearWorkspaceEditor()
+    if (movedSelectedNode) await selectWorkspaceFile(movedSelectedNode)
+    else filesError.value = `文件已移动，但未能重新打开：${nextSelectedPath}`
+  } catch (err) {
+    filesError.value = (err as Error).message || failureMessage
+  }
+}
+
 const renameWorkspaceNode = async (node: FileNode, newName?: string) => {
   if (node.readonly) return
   const name = newName ?? window.prompt('新的名称', node.name)?.trim()
   if (!name || name === node.name) return
-  filesError.value = ''
-  try {
-    const oldPath = node.path
-    const parentPath = workspaceParentPath(oldPath)
-    const target = joinWorkspacePath(parentPath, name)
-    const res = await api.renamePath(oldPath, target)
-    removeRecentWorkspacePath(oldPath)
-    await refreshWorkspaceDirectory(parentPath)
-    const renamed = (findWorkspaceNode(workspaceFiles.value, res.file.path) || res.file) as FileNode
-    await selectWorkspaceFile(renamed)
-  } catch (err) {
-    filesError.value = (err as Error).message || '重命名失败'
+  if (/[\\/]/.test(name)) {
+    filesError.value = '名称不能包含 / 或 \\；移动位置请拖动到目标文件夹'
+    return
   }
+  await relocateWorkspaceNode(node, joinWorkspacePath(workspaceParentPath(node.path), name), '重命名失败')
 }
 
 const handleTreeRename = (node: FileNode, newName: string) => {
@@ -2364,33 +2513,7 @@ const moveWorkspaceNode = async (node: FileNode, targetDirPath: string) => {
 
   const targetPath = joinWorkspacePath(targetDir, node.name)
   if (!targetPath || targetPath === node.path) return
-
-  const selectedBeforeMove = selectedWorkspacePath.value
-  const selectedWasInsideMove = selectedBeforeMove === node.path || selectedBeforeMove.startsWith(`${node.path}/`)
-  if (selectedWasInsideMove && workspaceDirty.value && !(await prepareWorkspaceSwitch())) return
-
-  filesError.value = ''
-  try {
-    const sourceParentPath = workspaceParentPath(node.path)
-    const res = await api.renamePath(node.path, targetPath)
-    removeRecentWorkspacePath(node.path)
-    await refreshWorkspaceDirectory(sourceParentPath)
-    if (targetDir !== sourceParentPath) await refreshWorkspaceDirectory(targetDir)
-
-    if (selectedWasInsideMove) {
-      const nextSelectedPath = selectedBeforeMove === node.path
-        ? res.file.path
-        : joinWorkspacePath(res.file.path, selectedBeforeMove.slice(node.path.length + 1))
-      const movedSelectedNode = await ensureWorkspaceNodeLoaded(nextSelectedPath)
-      selectedWorkspaceFile.value = null
-      localStorage.removeItem(workspaceFileStorageKey.value)
-      clearWorkspaceEditor()
-      if (movedSelectedNode) await selectWorkspaceFile(movedSelectedNode)
-      else filesError.value = `文件已移动，但未能重新打开：${nextSelectedPath}`
-    }
-  } catch (err) {
-    filesError.value = (err as Error).message || '移动失败'
-  }
+  await relocateWorkspaceNode(node, targetPath, '移动失败')
 }
 
 const deleteWorkspaceNode = async (node: FileNode) => {
@@ -3112,6 +3235,176 @@ const libraryViewVisible = computed(() => workbenchViewVisible.value && !hasPape
   && (sidebarMode.value === 'library' || sidebarMode.value === 'ieee'))
 const fileViewVisible = computed(() => workbenchViewVisible.value && !hasPaper.value && sidebarMode.value === 'files')
 
+// ── Global icon rail (desktop) ──
+// One left panel at a time: each rail item is a view plus its panel; clicking
+// the active item collapses / expands the panel (same as Ctrl+B).
+const railActive = computed<RailItemId>(() => activeRailItem({
+  routeName: String(route.name || ''),
+  sidebarMode: sidebarMode.value,
+  projectPanel: projectPanel.value,
+  isProjectWorkspace: isProjectWorkspace.value,
+  readingPaper: hasPaper.value && !isTemporaryReader.value,
+}))
+const railItems = computed<AppRailItem[]>(() => {
+  const items: AppRailItem[] = [
+    // One search entry for files and papers (the palette defaults to files).
+    {
+      id: 'quick-open',
+      label: '搜索',
+      icon: 'search',
+      group: 'main',
+      title: headerMerged.value ? '搜索：文件（Ctrl+P）/ 论文（Ctrl+K，或输入 ?）' : '快速打开文件（Ctrl+P）',
+      action: true,
+    },
+    { id: 'library', label: '文献库', icon: 'library', group: 'main', title: hasPaper.value ? '文献库（返回文献列表）' : '文献库' },
+  ]
+  if (hasPaper.value && !isTemporaryReader.value) items.push({ id: 'notes', label: '笔记', icon: 'notes', group: 'main', title: '当前文献的笔记' })
+  items.push(
+    { id: 'files', label: '文件', icon: 'files', group: 'main', title: '通用文件区' },
+    { id: 'projects', label: '项目', icon: 'projects', group: 'main', title: isProjectWorkspace.value ? '科研项目列表' : '科研项目' },
+  )
+  if (isProjectWorkspace.value) {
+    items.push(
+      { id: 'project-files', label: '文件树', icon: 'tree', group: 'sub', title: '项目文件树' },
+      { id: 'project-git', label: 'Git', icon: 'git', group: 'sub', title: '项目 Git' },
+      { id: 'project-history', label: '历史', icon: 'history', group: 'sub', title: '写作历史' },
+    )
+  }
+  if (headerMerged.value) {
+    items.push(
+      { id: 'upload', label: '上传 PDF', icon: 'upload', group: 'bottom', action: true },
+      {
+        id: 'theme',
+        label: theme.mode === 'light' ? '暗色模式' : '浅色模式',
+        icon: theme.mode === 'light' ? 'moon' : 'sun',
+        group: 'bottom',
+        action: true,
+      },
+    )
+  }
+  // The left chat is a panel next to the rail. Otherwise the chat toggle
+  // stays at the top right (tab strip), where the chat's own close button is.
+  if (chatForm.value === 'left') items.push({ id: 'chat', label: 'AI 对话', icon: 'chat', group: 'bottom', title: 'AI 对话（Ctrl+Alt+B）' })
+  items.push({ id: 'settings', label: '设置', icon: 'settings', group: 'bottom' })
+  return items
+})
+const railSubLabel = computed(() => isProjectWorkspace.value ? (projectsStore.currentProject?.name || '项目') : '')
+
+// Desktop can fold the top bar into the rail (brand, upload, theme, chat) and
+// the tab strip (search). An installed PWA in Window Controls Overlay mode
+// keeps it: there the top bar is the draggable title bar.
+const WCO_QUERY = '(display-mode: window-controls-overlay)'
+const windowControlsOverlay = ref(window.matchMedia?.(WCO_QUERY).matches ?? false)
+const onWindowControlsOverlayChange = (event: MediaQueryListEvent) => { windowControlsOverlay.value = event.matches }
+const headerMerged = computed(() => !isMobile.value && prefs.headerMerged && !windowControlsOverlay.value)
+const topSearchRef = ref<{ focus: (text?: string) => void } | null>(null)
+const taskStatusSlot = ref<HTMLElement | null>(null)
+const toggleThemeAnimated = () => animateLayout(() => theme.toggleMode(), 'theme')
+
+// ── Chat form ──
+// Writing (a LaTeX / Markdown file in the file view) and everything else keep
+// their own chat form and open state. Both start docked and open; choosing
+// e.g. a floating chat for writing (or closing it there) is remembered for
+// that context only.
+const chatContext = computed<ChatContext>(() => chatContextFor({ fileViewVisible: fileViewVisible.value, proseFile: workspaceIsProse.value }))
+const chatOpenByContext = ref<Record<ChatContext, boolean>>({ default: true, writing: true })
+const chatOpen = computed({
+  get: () => chatOpenByContext.value[chatContext.value],
+  set: (open: boolean) => { chatOpenByContext.value = { ...chatOpenByContext.value, [chatContext.value]: open } },
+})
+const chatForm = computed<ChatForm>(() => effectiveChatForm(
+  chatContext.value === 'writing' ? prefs.chatFormWriting : prefs.chatFormDefault,
+  prefs.chatLeftDockEnabled,
+))
+const setChatForm = (form: ChatForm) => animateLayout(() => {
+  if (chatContext.value === 'writing') prefs.chatFormWriting = form
+  else prefs.chatFormDefault = form
+  chatOpen.value = true
+}, 'chat')
+const toggleSidebarPanel = () => animateLayout(() => { sidebarOpen.value = !sidebarOpen.value }, 'sidebar')
+const toggleChatPanel = () => animateLayout(() => { chatOpen.value = !chatOpen.value }, 'chat')
+const closeChatPanel = () => animateLayout(() => { chatOpen.value = false }, 'chat')
+const chatFormOptions = computed(() => [
+  { form: 'docked' as const, label: '停靠右侧', title: '固定在右侧，占用工作区宽度' },
+  { form: 'floating' as const, label: '浮动', title: '浮在右侧上方，不改变编辑器和 PDF 的宽度' },
+  ...(prefs.chatLeftDockEnabled ? [{ form: 'left' as const, label: '左侧（实验）', title: '与左侧栏共用位置，打开时收起侧栏' }] : []),
+])
+const chatContextLabel = computed(() => chatContext.value === 'writing' ? '写作（LaTeX / Markdown）' : '阅读与其他页面')
+// Only the docked column takes width from the workbench.
+const chatPanelWidth = computed(() => (chatOpen.value && chatForm.value !== 'floating' ? chatWidth.value : 0))
+// The left dock shares the slot with the side panel: one at a time.
+watch([chatOpen, chatForm], ([open, form]) => {
+  if (open && form === 'left' && !isMobile.value) sidebarOpen.value = false
+})
+watch(sidebarOpen, (open) => {
+  if (open && chatForm.value === 'left' && chatOpen.value) chatOpen.value = false
+})
+const chatFormMenuOpen = ref(false)
+// Opening the chat by hand ends focus mode without restoring.
+watch(chatOpen, (open) => {
+  if (open && focusMode.value) {
+    focusMode.value = false
+    focusModeRestore = null
+  }
+})
+
+// With the left chat open, the rail marks the chat instead of the hidden panel.
+const railDisplayActive = computed(() => (chatForm.value === 'left' && chatOpen.value ? 'chat' : railActive.value))
+const railPanelOpen = computed(() => (railDisplayActive.value === 'chat' ? true : sidebarOpen.value))
+
+const onRailSelect = (id: string) => {
+  if (id === 'quick-open') {
+    void openQuickOpen()
+    return
+  }
+  if (id === 'upload') {
+    openUpload()
+    return
+  }
+  if (id === 'theme') {
+    void toggleThemeAnimated()
+    return
+  }
+  if (id === 'chat') {
+    void toggleChatPanel()
+    return
+  }
+  // While a paper is open, 文献库 / 文件 lead back to their view instead of
+  // only toggling the panel.
+  const leavesReader = hasPaper.value && (id === 'library' || id === 'files')
+  if (id === railActive.value && !leavesReader) {
+    void toggleSidebarPanel()
+    return
+  }
+  void animateLayout(async () => {
+    sidebarOpen.value = true
+    // Route watchers derive the sidebar mode (and its persistence) from these.
+    if (id === 'library') await router.push('/')
+    else if (id === 'files') await router.push('/files')
+    else if (id === 'projects') await router.push('/projects')
+    else if (id === 'settings') await router.push({ path: '/settings', query: { section: settingsSection.value } })
+    else if (id === 'project-files' || id === 'project-git' || id === 'project-history') {
+      const panel = id.slice('project-'.length) as 'files' | 'git' | 'history'
+      if (panel !== 'history') closeProjectHistoryCompare()
+      projectPanel.value = panel
+    }
+  }, 'view')
+}
+
+// Each panel keeps its own width (the file trees share one).
+const sidebarWidths = parseSidebarWidths(localStorage.getItem(SIDEBAR_WIDTHS_STORAGE_KEY))
+const currentSidebarWidthKey = computed(() => sidebarWidthKey(railActive.value))
+const applySidebarPanelWidth = () => {
+  const legacy = Number.parseInt(localStorage.getItem('yarc-sidebar-width') || '', 10)
+  const width = sidebarWidths[currentSidebarWidthKey.value] ?? (Number.isFinite(legacy) ? legacy : 300)
+  sidebarWidth.value = clampPanelWidth(width, SIDEBAR_MIN_WIDTH)
+}
+watch(currentSidebarWidthKey, applySidebarPanelWidth)
+const rememberSidebarPanelWidth = () => {
+  sidebarWidths[currentSidebarWidthKey.value] = sidebarWidth.value
+  try { localStorage.setItem(SIDEBAR_WIDTHS_STORAGE_KEY, JSON.stringify(sidebarWidths)) } catch { /* optional */ }
+}
+
 // Mount PDFs outside the selected-file branch so text/file/workspace switches
 // do not destroy their document, scroll position, zoom or rendered pages.
 const workspacePdfReaders = ref<CachedPdfReader[]>([])
@@ -3123,7 +3416,7 @@ watch([workspacePdfDocumentId, workspacePdfUrl, () => recentWorkspaceFiles.value
     title: selectedWorkspaceFile.value?.name || 'PDF',
   } : null
   workspacePdfReaders.value = retainPdfReader(workspacePdfReaders.value, current,
-    new Set(recentWorkspaceFiles.value.map(fileTabKey)), WORKSPACE_RECENT_FILES_LIMIT)
+    new Set(recentWorkspaceFiles.value.map(fileTabKey)), WORKSPACE_PREVIEW_RETAIN_LIMIT)
 })
 
 watch(activeLatexPanelKey, (key) => {
@@ -3136,7 +3429,7 @@ watch(activeLatexPanelKey, (key) => {
     }
     latexPanels.value.push(panel)
     // Keep the pool bounded; evict idle readers before running compilations.
-    while (latexPanels.value.length > WORKSPACE_RECENT_FILES_LIMIT) {
+    while (latexPanels.value.length > WORKSPACE_PREVIEW_RETAIN_LIMIT) {
       const index = latexPanels.value.findIndex(item => item.key !== key && !item.status.active && !item.status.loading)
       if (index < 0) break
       latexPanels.value.splice(index, 1)
@@ -3268,6 +3561,19 @@ const selectWorkbenchTab = async (key: string) => {
   if (file) await switchWorkspaceTab(file)
 }
 
+// Switching between the library, a paper and a file changes the whole view:
+// crossfade it. Tabs of the same kind switch instantly.
+const workbenchTabKind = (key: string) => {
+  if (key === LIBRARY_TAB_KEY) return 'library'
+  return readerTabs.value.some(tab => paperTabKey(tab.paper.id) === key) ? 'paper' : 'file'
+}
+const onWorkbenchTabSelect = (key: string) => {
+  if (key !== activeTabKey.value && (!activeTabKey.value || workbenchTabKind(key) !== workbenchTabKind(activeTabKey.value))) {
+    return animateLayout(() => selectWorkbenchTab(key), 'tab')
+  }
+  return selectWorkbenchTab(key)
+}
+
 const closeLibraryTab = async () => {
   if (activeTabKey.value !== LIBRARY_TAB_KEY) {
     setLibraryTabOpen(false)
@@ -3327,7 +3633,160 @@ const isFindShortcut = (event: KeyboardEvent) =>
 const isReplaceShortcut = (event: KeyboardEvent) =>
   (event.key === 'h' || event.key === 'H') && (event.ctrlKey || event.metaKey) && !event.altKey
 
+// ── Quick open (Ctrl+P) ──
+const quickOpenVisible = ref(false)
+const quickOpenLoading = ref(false)
+const quickOpenIndex = shallowRef<{ scope: string; paths: string[] }>({ scope: '', paths: [] })
+let quickOpenRequest = 0
+const quickOpenScope = computed(() => (currentWorkspaceProjectId.value ? `project:${currentWorkspaceProjectId.value}` : 'global'))
+const quickOpenScopeLabel = computed(() => (isProjectWorkspace.value
+  ? projectsStore.currentProject?.name || '科研项目'
+  : '通用文件'))
+// Most recently used first, without the file already on screen, so Ctrl+P
+// then Enter goes back to the previous file.
+const quickOpenRecent = computed<QuickOpenItem[]>(() => workspaceSwitcherItems.value
+  .filter(file => fileTabKey(file) !== activeTabKey.value)
+  .map(file => ({
+    key: fileTabKey(file),
+    path: file.path,
+    name: file.name,
+    scope: isCurrentWorkspaceFile(file) ? undefined : workspaceFileProjectName(file),
+    recent: true,
+  })))
+const quickOpenFiles = computed<QuickOpenItem[]>(() => {
+  if (quickOpenIndex.value.scope !== quickOpenScope.value) return []
+  const projectId = currentWorkspaceProjectId.value
+  return quickOpenIndex.value.paths.map(path => ({
+    key: fileTabKey({ projectId, path }),
+    path,
+    name: path.slice(path.lastIndexOf('/') + 1),
+  }))
+})
+
+// One palette: files (Ctrl+P, default) and, with the top bar folded away,
+// papers (Ctrl+K or "?" in the field).
+const quickOpenMode = ref<QuickOpenMode>('files')
+const openQuickOpen = async (mode: QuickOpenMode = 'files') => {
+  const target = mode === 'papers' && !headerMerged.value ? 'files' : mode
+  const wasOpen = quickOpenVisible.value
+  quickOpenMode.value = target
+  quickOpenVisible.value = true
+  if (target === 'papers') {
+    await nextTick()
+    topSearchRef.value?.focus()
+    return
+  }
+  if (!wasOpen) await refreshFileIndex()
+}
+const onQuickOpenPaperQuery = async (text: string) => {
+  await nextTick()
+  topSearchRef.value?.focus(text)
+}
+// Opening a result or a save / import dialog leaves the palette; the paper
+// results stay for the next Ctrl+K.
+const leavePaletteFor = (action: () => unknown) => {
+  quickOpenVisible.value = false
+  void action()
+}
+// The handlers are declared further down; resolve them when called.
+const onPaperSearchSelect = (paper: Parameters<typeof handleSearchSelect>[0]) => leavePaletteFor(() => handleSearchSelect(paper))
+const onPaperSearchSave = (papers: Parameters<typeof handleSearchSave>[0]) => leavePaletteFor(() => handleSearchSave(papers))
+const onPaperSearchImport = (papers: Parameters<typeof handleSearchImportPdf>[0]) => leavePaletteFor(() => handleSearchImportPdf(papers))
+const onPaperSearchRead = (paper: Parameters<typeof openTemporaryPdf>[0]) => leavePaletteFor(() => openTemporaryPdf(paper))
+
+// Shared by quick open and the file panel filter.
+const refreshFileIndex = async () => {
+  const scope = quickOpenScope.value
+  const request = ++quickOpenRequest
+  // Reuse this workspace's last index immediately and refresh it quietly.
+  quickOpenLoading.value = quickOpenIndex.value.scope !== scope
+  try {
+    const res = await api.getFileIndex()
+    if (request === quickOpenRequest && scope === quickOpenScope.value) {
+      quickOpenIndex.value = { scope, paths: (res.files || []).filter((path): path is string => typeof path === 'string' && !!path) }
+    }
+  } catch {
+    // Recent files stay available without the index.
+  } finally {
+    if (request === quickOpenRequest) quickOpenLoading.value = false
+  }
+}
+
+// Like VS Code, dismissing the palette returns focus to the editor.
+const closeQuickOpen = () => {
+  quickOpenVisible.value = false
+  if (fileViewVisible.value && selectedWorkspaceFile.value?.editable) void nextTick(() => workspaceEditorRef.value?.focus())
+}
+
+// ── File panel: filter, reveal, collapse ──
+const fileFilterQuery = ref('')
+// The cached index shows at once; a quiet refresh picks up new files.
+const activateFileFilter = () => { void refreshFileIndex() }
+watch(quickOpenScope, () => { fileFilterQuery.value = '' })
+const selectFileFilterItem = async (item: QuickOpenItem) => {
+  fileFilterQuery.value = ''
+  await selectQuickOpenItem(item)
+  await nextTick()
+  fileTreeRef.value?.revealSelected()
+}
+const revealWorkspaceFileInTree = () => {
+  fileFilterQuery.value = ''
+  fileTreeRef.value?.revealSelected()
+}
+const collapseWorkspaceTree = () => {
+  fileTreeRef.value?.collapseAll()
+}
+
+const selectQuickOpenItem = async (item: QuickOpenItem) => {
+  quickOpenVisible.value = false
+  const target = parseFileTabKey(item.key)
+  if (!target) return
+  const file: WorkspaceRecentFile = workspaceSwitcherItems.value.find(candidate => fileTabKey(candidate) === item.key)
+    ?? { name: item.name, path: target.path, type: 'file', projectId: target.projectId, projectName: null }
+  await switchWorkspaceTab(file)
+  await nextTick()
+  if (selectedWorkspacePath.value === target.path) workspaceEditorRef.value?.focus()
+}
+
+// VS Code-style workbench shortcuts. Editor-level shortcuts (e.g. LaTeX
+// Ctrl+B for \textbf) run first and mark the event as handled.
+const handleWorkbenchShortcut = (event: KeyboardEvent) => {
+  if (event.defaultPrevented || event.isComposing || !(event.ctrlKey || event.metaKey) || event.shiftKey) return false
+  const key = event.key.toLowerCase()
+  if (key === 'p' && !event.altKey) {
+    // Also replaces the browser's print dialog, as in VS Code for the web.
+    event.preventDefault()
+    void openQuickOpen()
+    return true
+  }
+  if (key === 'k' && !event.altKey) {
+    // Ctrl+K: paper search (the palette, or the top bar when it is shown).
+    event.preventDefault()
+    if (headerMerged.value) void openQuickOpen('papers')
+    else topSearchRef.value?.focus()
+    return true
+  }
+  if (key === 'b' && !isMobile.value) {
+    // Ctrl+B: side bar; Ctrl+Alt+B: AI chat (VS Code's secondary side bar).
+    event.preventDefault()
+    if (event.altKey) void toggleChatPanel()
+    else void toggleSidebarPanel()
+    return true
+  }
+  if (key === 'g' && !event.altKey) {
+    if (hasPaper.value || sidebarMode.value !== 'files' || !selectedWorkspaceFile.value?.editable
+      || !markdownEditorVisible.value || htmlPreviewVisible.value) return false
+    // Inside CodeMirror the editor keymap already owns Mod-g.
+    if ((event.target as HTMLElement | null)?.closest('.cm-editor')) return false
+    event.preventDefault()
+    workspaceEditorRef.value?.openGotoLine()
+    return true
+  }
+  return false
+}
+
 const onDocumentKeydown = (event: KeyboardEvent) => {
+  if (handleWorkbenchShortcut(event)) return
   if (isFindShortcut(event) || isReplaceShortcut(event)) {
     if (hasPaper.value || sidebarMode.value !== 'files' || !selectedWorkspaceFile.value?.editable || htmlPreviewVisible.value) return
     // Inside CodeMirror the editor keymap already owns Mod-f / Mod-h.
@@ -3363,13 +3822,13 @@ const onDocumentKeydown = (event: KeyboardEvent) => {
 
 onMounted(async () => {
   window.addEventListener('resize', onResize)
+  window.matchMedia?.(WCO_QUERY).addEventListener?.('change', onWindowControlsOverlayChange)
   window.addEventListener('yarc-open-chat', openChatPanel)
   window.addEventListener('yarc-open-temporary-pdf', onOpenTemporaryPdf)
   document.addEventListener('click', onDocumentClick)
   document.addEventListener('keydown', onDocumentKeydown)
   document.addEventListener('scroll', closeAllContextMenus, true)
-  const saved = Number.parseInt(localStorage.getItem('yarc-sidebar-width') || '', 10)
-  if (Number.isFinite(saved)) sidebarWidth.value = clampPanelWidth(saved, SIDEBAR_MIN_WIDTH)
+  applySidebarPanelWidth()
   const savedChat = Number.parseInt(localStorage.getItem('yarc-chat-width') || '', 10)
   if (Number.isFinite(savedChat)) chatWidth.value = clampPanelWidth(savedChat, CHAT_MIN_WIDTH)
 
@@ -3400,6 +3859,7 @@ onBeforeUnmount(() => {
   persistLatexSessions()
   for (const paperId of temporaryPdfPollTimers.keys()) clearTemporaryPdfPoll(paperId)
   window.removeEventListener('resize', onResize)
+  window.matchMedia?.(WCO_QUERY).removeEventListener?.('change', onWindowControlsOverlayChange)
   window.removeEventListener('yarc-open-chat', openChatPanel)
   window.removeEventListener('yarc-open-temporary-pdf', onOpenTemporaryPdf)
   document.removeEventListener('click', onDocumentClick)
@@ -3409,7 +3869,8 @@ onBeforeUnmount(() => {
     window.clearTimeout(workspaceFilesRefreshTimer)
     workspaceFilesRefreshTimer = null
   }
-  workspaceFilesRefreshPath = undefined
+  workspaceFilesRefreshPaths.clear()
+  workspaceFilesRefreshAll = false
 })
 
 // ── Drag resize ──────────────────────────────────────────────────────────────
@@ -3445,7 +3906,8 @@ const applyDrag = () => {
   if (resizing === 'left') {
     sidebarWidth.value = clampPanelWidth(startW + d, SIDEBAR_MIN_WIDTH)
   } else {
-    chatWidth.value = clampPanelWidth(startW - d, CHAT_MIN_WIDTH)
+    // The left dock grows to the right; docked / floating grow to the left.
+    chatWidth.value = clampPanelWidth(chatForm.value === 'left' ? startW + d : startW - d, CHAT_MIN_WIDTH)
   }
 }
 
@@ -3456,6 +3918,7 @@ const onDrag = (e: MouseEvent) => {
 }
 
 const stopResize = () => {
+  const wasResizing = resizing
   resizing = null
   pendingDragX = null
   if (dragRaf) {
@@ -3472,8 +3935,12 @@ const stopResize = () => {
   const chat = document.querySelector('.app-chat') as HTMLElement
   if (sidebar) sidebar.style.transition = ''
   if (chat) chat.style.transition = ''
-  localStorage.setItem('yarc-sidebar-width', String(sidebarWidth.value))
-  localStorage.setItem('yarc-chat-width', String(chatWidth.value))
+  if (wasResizing === 'left') {
+    localStorage.setItem('yarc-sidebar-width', String(sidebarWidth.value))
+    rememberSidebarPanelWidth()
+  } else if (wasResizing === 'right') {
+    localStorage.setItem('yarc-chat-width', String(chatWidth.value))
+  }
 }
 
 // ── Paper / note selection ──────────────────────────────────────────────────
@@ -3582,34 +4049,39 @@ const refreshSearchCategoriesSoon = () => {
   }, 200)
 }
 
+// Refetch one directory listing; if it vanished, fall back to its nearest
+// loaded ancestor (finally the root) instead of reloading the whole tree.
+const refreshWorkspaceListing = async (path: string): Promise<void> => {
+  try {
+    await refreshWorkspaceDirectory(path)
+  } catch {
+    if (path) await refreshWorkspaceListing(workspaceRefreshTarget(workspaceFiles.value, path))
+    else await loadWorkspaceFiles(true)
+  }
+}
+
 const refreshWorkspaceFilesSoon = (changedPath?: string) => {
   workspaceFilesStale = true
   if (sidebarMode.value !== 'files') return
 
+  // Collect every directory touched during the debounce window. An agent
+  // writing several files at once must refresh all of their folders, not only
+  // the last one reported.
   if (changedPath) {
-    const normalizedPath = normalizeWorkspaceFilePath(changedPath)
-    const changedNode = findWorkspaceNode(workspaceFiles.value, normalizedPath)
-    const candidatePath = changedNode?.type === 'directory' && changedNode.children !== undefined
-      ? normalizedPath
-      : workspaceParentPath(normalizedPath)
-    const parentNode = candidatePath ? findWorkspaceNode(workspaceFiles.value, candidatePath) : null
-    workspaceFilesRefreshPath = !candidatePath || (parentNode?.type === 'directory' && parentNode.children !== undefined)
-      ? candidatePath
-      : undefined
+    workspaceFilesRefreshPaths.add(workspaceRefreshTarget(workspaceFiles.value, normalizeWorkspaceFilePath(changedPath)))
   } else {
-    workspaceFilesRefreshPath = undefined
+    workspaceFilesRefreshAll = true
   }
 
   if (workspaceFilesRefreshTimer !== null) window.clearTimeout(workspaceFilesRefreshTimer)
   workspaceFilesRefreshTimer = window.setTimeout(() => {
     workspaceFilesRefreshTimer = null
-    const path = workspaceFilesRefreshPath
-    workspaceFilesRefreshPath = undefined
-    if (path !== undefined) {
-      void refreshWorkspaceDirectory(path).catch(() => { void loadWorkspaceFiles(true) })
-    } else {
-      void loadWorkspaceFiles(true)
-    }
+    const paths = Array.from(workspaceFilesRefreshPaths)
+    const all = workspaceFilesRefreshAll
+    workspaceFilesRefreshPaths.clear()
+    workspaceFilesRefreshAll = false
+    if (all) void loadWorkspaceFiles(true)
+    else for (const path of paths) void refreshWorkspaceListing(path)
   }, 80)
 }
 
@@ -3744,7 +4216,8 @@ onBeforeUnmount(() => {
     window.clearTimeout(workspaceFilesRefreshTimer)
     workspaceFilesRefreshTimer = null
   }
-  workspaceFilesRefreshPath = undefined
+  workspaceFilesRefreshPaths.clear()
+  workspaceFilesRefreshAll = false
 })
 
 const openContextMenu = (e: Event, cat?: { id: string; name: string; parentId?: string | null }) => {
@@ -3823,6 +4296,8 @@ const onDocumentClick = () => {
   if (searchPaperContextMenu.value.visible) closeSearchPaperContextMenu()
   if (fileContextMenu.value.visible) closeFileContextMenu()
   if (ieeeJournalContextMenu.value.visible) ieeeJournalContextMenu.value.visible = false
+  if (chatFormMenuOpen.value) chatFormMenuOpen.value = false
+  if (latexLayoutMenuOpen.value) latexLayoutMenuOpen.value = false
 }
 
 const openPaperContextMenu = (e: MouseEvent, paper: any) => {
@@ -4490,9 +4965,9 @@ const showSearchPaperPopup = (paper: any) => {
 <template>
   <div class="app-layout">
     <!-- ── Header ─────────────────────────────────────────────────────────── -->
-    <header class="app-header">
+    <header v-if="!headerMerged" class="app-header">
       <div class="header-left">
-        <button class="icon-btn" @click="isMobile ? (mobileSidebar = !mobileSidebar) : (sidebarOpen = !sidebarOpen)">
+        <button class="icon-btn" title="侧栏 (Ctrl+B)" @click="isMobile ? (mobileSidebar = !mobileSidebar) : toggleSidebarPanel()">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M3 12h18M3 6h18M3 18h18"/></svg>
         </button>
         <span class="brand">YARC</span>
@@ -4500,6 +4975,7 @@ const showSearchPaperPopup = (paper: any) => {
 
       <div class="header-center">
         <TopSearchBar
+          ref="topSearchRef"
           @select="handleSearchSelect"
           @save="handleSearchSave"
           @importPdf="handleSearchImportPdf"
@@ -4514,18 +4990,28 @@ const showSearchPaperPopup = (paper: any) => {
         <button class="icon-btn" @click="openUpload" title="上传 PDF">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
         </button>
-        <button class="icon-btn" @click="theme.toggleMode()" :title="theme.mode === 'light' ? '暗色模式' : '浅色模式'">
+        <button class="icon-btn" @click="toggleThemeAnimated()" :title="theme.mode === 'light' ? '暗色模式' : '浅色模式'">
           <svg v-if="theme.mode === 'light'" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 12.79A9 9 0 1111.21 3 7 7 0 0021 12.79z"/></svg>
           <svg v-else width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="5"/><path d="M12 1v2M12 21v2M4.22 4.22l1.42 1.42M18.36 18.36l1.42 1.42M1 12h2M21 12h2M4.22 19.78l1.42-1.42M18.36 5.64l1.42-1.42"/></svg>
         </button>
-        <button class="icon-btn chat-toggle" :class="{ active: chatOpen }" @click="isMobile ? (mobileChat = !mobileChat) : (chatOpen = !chatOpen)" title="AI 对话">
+        <button class="icon-btn chat-toggle" :class="{ active: chatOpen }" @click="isMobile ? (mobileChat = !mobileChat) : toggleChatPanel()" title="AI 对话 (Ctrl+Alt+B)">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/></svg>
         </button>
       </div>
     </header>
 
     <!-- ── Body ────────────────────────────────────────────────────────────── -->
-    <div class="app-body">
+    <div class="app-body" :class="{ 'has-rail': !isMobile }">
+      <AppRail
+        v-if="!isMobile"
+        :items="railItems"
+        :active="railDisplayActive"
+        :panel-open="railPanelOpen"
+        :sub-label="railSubLabel"
+        :brand="headerMerged"
+        @select="onRailSelect"
+        @brand="onRailSelect('library')"
+      />
       <div v-if="isMobile && mobileSidebar" class="mobile-overlay" @click="mobileSidebar = false" />
 
       <!-- Left side: category page or notes page -->
@@ -4533,7 +5019,9 @@ const showSearchPaperPopup = (paper: any) => {
         v-show="isMobile ? mobileSidebar : true"
         class="app-sidebar"
         :class="{ 'mobile-drawer': isMobile, closed: !isMobile && !sidebarOpen }"
-        :style="!isMobile ? { width: sidebarPanelWidth + 'px', minWidth: sidebarPanelWidth + 'px' } : {}"
+        :style="!isMobile ? { width: sidebarWidth + 'px', minWidth: sidebarWidth + 'px' } : {}"
+        :inert="!isMobile && !sidebarOpen"
+        :aria-hidden="!isMobile && !sidebarOpen"
       >
         <Transition name="sidebar-panel">
         <section v-if="isProjectMode && !isProjectWorkspace" key="project-navigation-panel" class="side-panel category-panel">
@@ -4554,7 +5042,8 @@ const showSearchPaperPopup = (paper: any) => {
             <h2>{{ sidebarMode === 'files' ? '文件' : sidebarMode === 'settings' ? '设置' : '文献库' }}</h2>
             <button v-if="sidebarMode === 'files'" class="side-mini-btn" :disabled="filesLoading" @click="loadWorkspaceFiles()">刷新</button>
           </div>
-          <nav v-if="isProjectWorkspace" class="project-file-tabs" aria-label="项目工作区视图">
+          <!-- Desktop: these live in the global rail. -->
+          <nav v-if="isProjectWorkspace && isMobile" class="project-file-tabs" aria-label="项目工作区视图">
             <button :class="{ active: projectPanel === 'files' }" @click="projectPanel = 'files'; closeProjectHistoryCompare()">文件</button>
             <button :class="{ active: projectPanel === 'git' }" @click="projectPanel = 'git'; closeProjectHistoryCompare()">Git</button>
             <button :class="{ active: projectPanel === 'history' }" @click="projectPanel = 'history'">历史</button>
@@ -4750,6 +5239,16 @@ const showSearchPaperPopup = (paper: any) => {
           >
             <div class="section-divider">
               <span class="divider-text">{{ isProjectWorkspace ? `${projectDirectoryLabel}/` : 'data/' }}</span>
+              <button class="add-search-cat-btn" :disabled="!selectedWorkspacePath" @click.stop="revealWorkspaceFileInTree" title="在文件树中定位当前文件" aria-label="定位当前文件">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="7" /><circle cx="12" cy="12" r="1.5" /><path d="M12 2v3M12 19v3M2 12h3M19 12h3" />
+                </svg>
+              </button>
+              <button class="add-search-cat-btn" @click.stop="collapseWorkspaceTree" title="全部折叠" aria-label="全部折叠">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m7 20 5-5 5 5" /><path d="m7 4 5 5 5-5" />
+                </svg>
+              </button>
               <button class="add-search-cat-btn" :disabled="workspaceUploading" @click.stop="openWorkspaceUploadPicker('')" title="上传文件">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
@@ -4759,18 +5258,32 @@ const showSearchPaperPopup = (paper: any) => {
               </button>
             </div>
             <input ref="workspaceUploadInput" class="visually-hidden-input" type="file" multiple @change="handleWorkspaceUploadInput" />
-            <div v-if="workspaceUploading" class="side-empty">正在上传文件…</div>
-            <div v-else-if="filesLoading && !workspaceFilesLoaded" class="side-empty">正在加载文件…</div>
+            <div v-if="filesLoading && !workspaceFilesLoaded" class="side-empty">正在加载文件…</div>
             <div v-else-if="filesError && !workspaceFiles.length" class="side-empty error-text">{{ filesError }}</div>
             <template v-else>
+              <!-- Keep the tree (and its scroll position) mounted while uploading. -->
+              <div v-if="workspaceUploading" class="side-empty">正在上传文件…</div>
               <div v-if="filesError" class="side-empty error-text">{{ filesError }}</div>
               <div v-if="workspaceTreeFromCache" class="side-empty workspace-offline-tree-note">离线模式：显示最近缓存的文件列表</div>
+              <FileFilter
+                v-if="workspaceFiles.length"
+                v-model:query="fileFilterQuery"
+                :files="quickOpenFiles"
+                :recent="quickOpenRecent"
+                :loading="quickOpenLoading"
+                :selected-path="selectedWorkspacePath"
+                @activate="activateFileFilter"
+                @select="selectFileFilterItem"
+              />
               <div v-if="!workspaceFiles.length" class="side-empty">暂无文件</div>
+              <!-- Hidden (not unmounted) while filtering, to keep expansion and scroll. -->
               <FileTree
                 v-if="filesVisited"
+                v-show="!fileFilterQuery.trim()"
                 ref="fileTreeRef"
                 :nodes="workspaceFiles"
                 :selected-path="selectedWorkspacePath"
+                :expansion-scope="projectWorkspaceId ? `project:${projectWorkspaceId}` : undefined"
                 :creating-parent-path="creatingParentPath"
                 :creating-type="creatingType"
                 :loading-paths="workspaceDirectoryLoading"
@@ -4970,7 +5483,7 @@ const showSearchPaperPopup = (paper: any) => {
             </div>
           </Teleport>
 
-          <div v-if="!isProjectMode" class="side-bottom">
+          <div v-if="!isProjectMode && isMobile" class="side-bottom">
             <button v-if="sidebarMode !== 'library' && sidebarMode !== 'ieee'" class="settings-link" @click="setSidebarMode('library')">
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
               <span>文献库</span>
@@ -5043,7 +5556,7 @@ const showSearchPaperPopup = (paper: any) => {
           </div>
         </section>
         </Transition>
-        <div v-if="isProjectMode" class="side-bottom project-route-bottom">
+        <div v-if="isProjectMode && isMobile" class="side-bottom project-route-bottom">
           <button class="settings-link" @click="router.push('/')">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
             <span>文献库</span>
@@ -5064,10 +5577,10 @@ const showSearchPaperPopup = (paper: any) => {
       <!-- Center: paper list page or PDF page -->
       <main class="app-main">
         <WorkbenchTabs
-          v-if="workbenchTabsVisible"
+          v-if="workbenchTabsVisible || headerMerged"
           :papers="paperWorkbenchTabs"
           :files="fileWorkbenchTabs"
-          @select="selectWorkbenchTab"
+          @select="onWorkbenchTabSelect"
           @close="closeWorkbenchTab"
         >
           <template v-if="workspaceToolbarFile" #actions>
@@ -5088,7 +5601,7 @@ const showSearchPaperPopup = (paper: any) => {
                 class="tab-tool-btn"
                 title="交换编辑区和预览区位置"
                 aria-label="交换编辑区和预览区位置"
-                @click="swapMarkdownSplitPanes"
+                @click="animateLayout(swapMarkdownSplitPanes)"
               ><ToolIcon name="swap" /></button>
               <div v-if="workspaceIsMarkdown" class="tab-tool-segment" role="tablist" aria-label="Markdown 显示模式">
                 <button
@@ -5101,7 +5614,7 @@ const showSearchPaperPopup = (paper: any) => {
                   :aria-selected="markdownViewMode === item.mode"
                   :aria-label="item.label"
                   :title="item.title"
-                  @click="setMarkdownViewMode(item.mode)"
+                  @click="animateLayout(() => setMarkdownViewMode(item.mode))"
                 ><ToolIcon :name="item.icon" /></button>
               </div>
               <div v-else-if="workspaceIsHtml" class="tab-tool-segment" role="group" aria-label="HTML 显示模式">
@@ -5123,6 +5636,71 @@ const showSearchPaperPopup = (paper: any) => {
                   title="静态预览 HTML（不运行 JavaScript）"
                   @click="htmlPreviewOpen = true"
                 ><ToolIcon name="preview" /><span>预览</span></button>
+              </div>
+              <button
+                v-if="workspaceIsMarkdown"
+                type="button"
+                class="tab-tool-btn"
+                :class="{ active: focusMode }"
+                :aria-pressed="focusMode"
+                :title="focusMode ? '退出专注模式（恢复侧栏和对话）' : '专注模式：收起侧栏和对话'"
+                aria-label="专注模式"
+                @click="toggleFocusMode"
+              ><ToolIcon name="focus" /></button>
+              <div v-if="workspaceIsLatex" class="tab-tool-menu" @click.stop>
+                <button
+                  type="button"
+                  class="tab-tool-btn"
+                  :class="{ active: latexLayoutMenuOpen || focusMode }"
+                  title="布局：分栏 / 仅编辑器 / 仅 PDF / 专注模式"
+                  aria-label="布局"
+                  aria-haspopup="menu"
+                  :aria-expanded="latexLayoutMenuOpen"
+                  @click="latexLayoutMenuOpen = !latexLayoutMenuOpen"
+                ><ToolIcon name="split" /></button>
+                <Transition name="popover">
+                <div v-if="latexLayoutMenuOpen" class="tab-tool-popover" role="menu" @keydown.escape="latexLayoutMenuOpen = false">
+                  <button
+                    v-for="option in ([
+                      { view: 'split', label: '分栏', hint: '编辑器 + PDF' },
+                      { view: 'editor', label: '仅编辑器', hint: '隐藏 PDF' },
+                      { view: 'pdf', label: '仅 PDF', hint: '在 PDF 中反向定位时回到分栏' },
+                    ] as const)"
+                    :key="option.view"
+                    type="button"
+                    role="menuitemradio"
+                    class="tab-tool-option"
+                    :class="{ active: latexView === option.view }"
+                    :aria-checked="latexView === option.view"
+                    :disabled="option.view !== 'editor' && !workspaceCanCompileLatex"
+                    @click="setLatexView(option.view)"
+                  ><span>{{ option.label }}</span><small>{{ option.hint }}</small></button>
+                  <div class="tab-tool-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="tab-tool-option"
+                    :disabled="latexView !== 'split'"
+                    @click="latexLayoutMenuOpen = false; animateLayout(swapLatexSplitPanes)"
+                  ><span>交换左右位置</span><small>当前编辑器在{{ latexSplitEditorFirst ? '左' : '右' }}侧</small></button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    class="tab-tool-option"
+                    :disabled="latexView !== 'split' || latexSplitRatio === null"
+                    @click="latexLayoutMenuOpen = false; animateLayout(resetLatexSplitRatio)"
+                  ><span>按行宽自动分配宽度</span><small>{{ latexSplitRatio === null ? '当前已是自动' : '也可双击分隔条' }}</small></button>
+                  <div class="tab-tool-sep" />
+                  <button
+                    type="button"
+                    role="menuitemcheckbox"
+                    class="tab-tool-option"
+                    :class="{ active: focusMode }"
+                    :aria-checked="focusMode"
+                    @click="toggleFocusMode"
+                  ><span>专注模式</span><small>{{ focusMode ? '退出并恢复侧栏和对话' : '收起侧栏和对话' }}</small></button>
+                </div>
+                </Transition>
               </div>
               <template v-if="workspaceIsLatex && latexBuildVisible">
                 <select
@@ -5167,7 +5745,7 @@ const showSearchPaperPopup = (paper: any) => {
               :disabled="!workspaceCanCompileLatex"
               :aria-pressed="latexEntryPath ? latexBuildVisible : undefined"
               :title="latexPdfToggleTitle"
-              @click="toggleLatexBuild"
+              @click="animateLayout(toggleLatexBuild)"
             ><ToolIcon :name="latexEntryPath ? 'panel-right' : 'play'" :size="13" /><span>{{ latexPdfToggleLabel }}</span></button>
             <button
               v-if="!workspaceCanEdit"
@@ -5178,6 +5756,23 @@ const showSearchPaperPopup = (paper: any) => {
               aria-label="用系统应用打开"
               @click="openWorkspaceFileWithSystemApp(workspaceToolbarFile)"
             ><ToolIcon name="external" /></button>
+          </template>
+          <template v-if="headerMerged" #global>
+            <!-- Import / summary progress (paper search itself is in Ctrl+P / Ctrl+K). -->
+            <div ref="taskStatusSlot" class="strip-task-status" />
+            <!-- Top right, like the old top bar: when the docked chat is open its
+                 own close button sits in the same corner. -->
+            <button
+              type="button"
+              class="tab-tool-btn strip-chat-toggle"
+              :class="{ active: chatOpen }"
+              :aria-pressed="chatOpen"
+              aria-label="AI 对话"
+              title="AI 对话 (Ctrl+Alt+B)"
+              @click="toggleChatPanel()"
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /></svg>
+            </button>
           </template>
         </WorkbenchTabs>
         <div class="app-main-view">
@@ -5239,6 +5834,7 @@ const showSearchPaperPopup = (paper: any) => {
               :source-file="panel.key === activeLatexPanelKey ? latexSourceFile : undefined"
               :source-line="panel.key === activeLatexPanelKey ? latexSourceLine : undefined"
               :source-column="panel.key === activeLatexPanelKey ? latexSourceColumn : undefined"
+              :pdf-max-auto-zoom="prefs.latexPdfMaxAutoZoom"
               @update:engine="value => { panel.engine = value; if (panel.key === activeLatexPanelKey) latexEngine = value }"
               @status="status => onLatexBuildStatus(panel, status)"
               @open-source="position => { if (panel.key === activeLatexPanelKey) openLatexSourcePosition(position) }"
@@ -5426,8 +6022,6 @@ const showSearchPaperPopup = (paper: any) => {
               <p>当前目录：{{ selectedWorkspaceFile.path || 'data/' }}</p>
             </div>
 
-            <div v-else-if="workspaceContentLoading && !latexBuildVisible" class="workspace-empty compact">正在读取文件…</div>
-
             <div v-else-if="selectedWorkspaceFile.editable" class="workspace-text-editor-wrap">
               <div v-if="workspaceIsOfflineCopy" class="workspace-offline-notice">
                 当前显示的是{{ workspaceOfflineCachedAt ? ` ${workspaceOfflineCachedAt} 保存的` : '' }}本地副本；恢复连接后会自动刷新，离线期间仅可阅读。
@@ -5472,6 +6066,8 @@ const showSearchPaperPopup = (paper: any) => {
                     'workspace-editor-content-split': markdownIsSplit,
                     'workspace-editor-content-editor-right': markdownIsSplit && !markdownSplitEditorOnLeft,
                     'workspace-latex-split': workspaceIsLatex && latexBuildVisible,
+                    'latex-split-auto': workspaceIsLatex && latexBuildVisible && latexSplitRatio === null,
+                    'latex-split-editor-right': workspaceIsLatex && latexBuildVisible && !latexSplitEditorFirst,
                   },
                 ]"
                 :style="markdownIsSplit
@@ -5568,37 +6164,44 @@ const showSearchPaperPopup = (paper: any) => {
               />
               <CodeEditor
                 ref="workspaceEditorRef"
-                :key="selectedWorkspacePath"
-                v-show="markdownEditorVisible && !htmlPreviewVisible"
-                v-model="workspaceContent"
+                v-show="markdownEditorVisible && !htmlPreviewVisible && !(workspaceIsLatex && latexBuildVisible && latexPdfOnly)"
+                :model-value="workspaceEditorValue"
+                :doc-key="workspaceEditorDocKey"
+                :suspended="workspaceContentLoading"
                 :language="workspaceLanguage"
                 :markdown-live="workspaceIsMarkdown && markdownViewMode === 'live'"
                 :readonly="!workspaceCanEdit"
-                :font-size="theme.editor.fontSize"
+                :font-size="workspaceEditorFontSize"
+                :max-line-width="workspaceEditorMaxLineWidth"
                 :tab-size="theme.editor.tabSize"
                 :line-wrap="theme.editor.lineWrap"
                 :line-numbers="theme.editor.lineNumbers"
                 :collab-y-text="currentLiveClient?.ytext || null"
                 class="workspace-code-editor"
+                @update:model-value="workspaceContent = $event"
                 @save="saveWorkspaceFile"
                 @scroll="onMarkdownEditorScroll"
                 @cursor="onWorkspaceEditorCursor"
               >
-                <template #statusbar="{ line, column, selected, selectedWords }">
+                <template #statusbar="{ line, column, selected, selectedWords, cursors, openGotoLine }">
                   <footer class="workspace-status-bar">
+                    <span class="status-save" :class="`tone-${workspaceSaveState.tone}`" :title="workspaceSaveState.title">
+                      <span class="status-save-dot" aria-hidden="true" />{{ workspaceSaveState.label }}
+                    </span>
                     <span>{{ workspaceDocStats.words }} 词</span>
                     <span>{{ workspaceDocStats.chars }} 字符</span>
-                    <span>{{ workspaceDocStats.lines }} 行</span>
                     <span class="status-spacer" />
+                    <span v-if="cursors > 1" class="status-selection">{{ cursors }} 个光标</span>
                     <span v-if="selected" class="status-selection">已选 {{ selectedWords }} 词 · {{ selected }} 字符</span>
-                    <span>行 {{ line }}，列 {{ column }}</span>
-                    <span v-if="workspaceFileInfo">{{ workspaceFileInfo }}</span>
-                    <span class="status-hint">Ctrl+F 查找 · Ctrl+H 替换</span>
+                    <button type="button" class="status-item" title="跳转到行 (Ctrl+G)" @click="openGotoLine()">行 {{ line }}，列 {{ column }}</button>
+                    <span class="status-muted">共 {{ workspaceDocStats.lines }} 行</span>
+                    <span class="status-muted" title="缩进宽度（可在设置中修改）">空格: {{ theme.editor.tabSize }}</span>
+                    <span v-if="workspaceFileInfo" class="status-muted">{{ workspaceFileInfo }}</span>
                   </footer>
                 </template>
               </CodeEditor>
               <div
-                v-if="workspaceIsLatex && latexBuildVisible"
+                v-if="workspaceIsLatex && latexBuildVisible && !latexPdfOnly"
                 ref="latexSplitDividerRef"
                 class="latex-split-divider"
                 :class="{ active: latexSplitResizeActive }"
@@ -5606,9 +6209,11 @@ const showSearchPaperPopup = (paper: any) => {
                 tabindex="0"
                 :aria-orientation="markdownSplitIsVertical() ? 'horizontal' : 'vertical'"
                 aria-label="调整 LaTeX 编辑器和 PDF 预览大小"
+                :title="latexSplitRatio === null ? '拖动调整宽度（当前按行宽自动分配）' : '拖动调整宽度，双击恢复按行宽自动分配'"
                 aria-valuemin="20"
                 aria-valuemax="80"
-                :aria-valuenow="Math.round(latexSplitRatio)"
+                :aria-valuenow="latexSplitRatio === null ? undefined : Math.round(latexSplitRatio)"
+                @dblclick="animateLayout(resetLatexSplitRatio)"
                 @pointerdown="startLatexSplitResize"
                 @pointermove="onLatexSplitResize"
                 @pointerup="endLatexSplitResize"
@@ -5742,31 +6347,117 @@ const showSearchPaperPopup = (paper: any) => {
         </div>
       </main>
 
-      <div v-if="!isMobile && chatOpen" class="resizer side-resizer" :class="{ active: resizing === 'right' }" @mousedown="startResize('right', $event)" />
+      <div
+        v-if="!isMobile && chatOpen && chatForm !== 'floating'"
+        class="resizer side-resizer"
+        :class="{ active: resizing === 'right', 'chat-left-resizer': chatForm === 'left' }"
+        @mousedown="startResize('right', $event)"
+      />
 
       <div v-if="isMobile && mobileChat" class="mobile-overlay" @click="mobileChat = false" />
 
       <aside
         v-show="isMobile ? mobileChat : true"
         class="app-chat"
-        :class="{ 'mobile-drawer': isMobile, 'bg-active': !!theme.backgroundImage, closed: !isMobile && !chatOpen }"
+        :class="{
+          'mobile-drawer': isMobile,
+          'bg-active': !!theme.backgroundImage,
+          closed: !isMobile && !chatOpen,
+          floating: !isMobile && chatForm === 'floating',
+          'below-tabs': !isMobile && chatForm === 'floating' && (workbenchTabsVisible || headerMerged),
+          'dock-left': !isMobile && chatForm === 'left',
+        }"
         :style="!isMobile ? { width: chatPanelWidth + 'px', minWidth: chatPanelWidth + 'px', '--chat-content-width': chatWidth + 'px' } : {}"
         :inert="isMobile ? !mobileChat : !chatOpen"
         :aria-hidden="isMobile ? !mobileChat : !chatOpen"
       >
         <div class="app-chat-content">
+        <div
+          v-if="!isMobile && chatForm === 'floating'"
+          class="chat-float-resizer"
+          aria-hidden="true"
+          @mousedown="startResize('right', $event)"
+        />
         <ChatPanel
           :current-resource="currentChatResource"
           :current-resource-notice="currentChatResourceNotice"
           :resolve-file-reference="resolveWorkspaceFileReference"
           :show-current-resource-notice="showCurrentChatResourceNotice"
-          @close="isMobile ? (mobileChat = false) : (chatOpen = false)"
+          @close="isMobile ? (mobileChat = false) : closeChatPanel()"
           @open-file="openWorkspaceFileReference"
-        />
+        >
+          <template v-if="!isMobile" #header-actions>
+            <div class="chat-form-menu" @keydown.escape.stop="chatFormMenuOpen = false">
+              <button
+                type="button"
+                class="tb-btn chat-form-trigger"
+                :class="{ active: chatFormMenuOpen }"
+                :title="`对话位置：${chatFormOptions.find(option => option.form === chatForm)?.label || ''}`"
+                aria-label="对话位置"
+                aria-haspopup="menu"
+                :aria-expanded="chatFormMenuOpen"
+                @click.stop="chatFormMenuOpen = !chatFormMenuOpen"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="18" height="18" rx="2" />
+                  <path v-if="chatForm === 'floating'" d="M13 8h5v8h-5z" />
+                  <path v-else-if="chatForm === 'left'" d="M9 3v18" />
+                  <path v-else d="M15 3v18" />
+                </svg>
+              </button>
+              <Transition name="popover">
+              <div v-if="chatFormMenuOpen" class="chat-form-popover" role="menu" @click.stop>
+                <div class="chat-form-popover-title">{{ chatContextLabel }}时的对话位置</div>
+                <button
+                  v-for="option in chatFormOptions"
+                  :key="option.form"
+                  type="button"
+                  role="menuitemradio"
+                  class="chat-form-option"
+                  :class="{ active: option.form === chatForm }"
+                  :aria-checked="option.form === chatForm"
+                  :title="option.title"
+                  @click="setChatForm(option.form); chatFormMenuOpen = false"
+                >
+                  <span>{{ option.label }}</span>
+                  <small>{{ option.title }}</small>
+                </button>
+              </div>
+              </Transition>
+            </div>
+          </template>
+        </ChatPanel>
         </div>
       </aside>
     </div>
 
+    <QuickOpen
+      v-model:mode="quickOpenMode"
+      :open="quickOpenVisible"
+      :recent="quickOpenRecent"
+      :files="quickOpenFiles"
+      :loading="quickOpenLoading"
+      :scope-label="quickOpenScopeLabel"
+      :papers-enabled="headerMerged"
+      @close="closeQuickOpen"
+      @select="selectQuickOpenItem"
+      @paper-query="onQuickOpenPaperQuery"
+    >
+      <template v-if="headerMerged" #papers>
+        <TopSearchBar
+          ref="topSearchRef"
+          embedded
+          :status-target="taskStatusSlot"
+          @select="onPaperSearchSelect"
+          @save="onPaperSearchSave"
+          @import-pdf="onPaperSearchImport"
+          @read-pdf="onPaperSearchRead"
+          @dismiss="closeQuickOpen"
+          @back="quickOpenMode = 'files'"
+          @reveal="openQuickOpen('papers')"
+        />
+      </template>
+    </QuickOpen>
     <UploadDialog v-if="showUpload" :categoryId="uploadCategoryId" @close="showUpload = false; refreshLibrary()" />
     <Modal v-model="showIeeeJournalDialog" title="添加 IEEE 期刊" maxWidth="560px" @close="newIeeeJournal = { displayName: '', publicationTitle: '', publicationNumber: '' }">
       <div class="ieee-journal-dialog">
@@ -6123,13 +6814,23 @@ const showSearchPaperPopup = (paper: any) => {
   flex-shrink: 0;
   transform: translateX(0);
   /* Width changes once, not on every animation frame. */
-  transition: transform 180ms ease;
+  transition: transform 180ms ease, visibility 0s;
   position: relative;
   z-index: 1;
 }
+/* Leave the flow at once (the workbench widens in a single reflow) but keep
+   the panel's width so it visibly slides out over it, like the chat panel.
+   Previously the width dropped to 0 first and the slide was clipped away. */
+.app-body.has-rail { --app-rail-width: 48px; }
 .app-sidebar.closed {
+  position: absolute;
+  inset-block: 0;
+  /* Slide out from behind the rail (which sits above it). */
+  left: var(--app-rail-width, 0px);
   pointer-events: none;
   transform: translateX(-100%);
+  visibility: hidden;
+  transition: transform 180ms ease, visibility 0s 180ms;
 }
 
 .sidebar-panel-enter-active,
@@ -6199,6 +6900,58 @@ const showSearchPaperPopup = (paper: any) => {
 .tab-tool-btn.labeled.primary:hover:not(:disabled) { background: var(--color-primary-hover); color: #fff; }
 .tab-tool-btn.danger { color: var(--color-error); }
 .tab-tool-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.tab-tool-menu { position: relative; display: flex; }
+/* Merged top bar: task progress and the chat toggle at the strip's right end. */
+.strip-task-status { display: flex; align-items: center; }
+.strip-task-status:empty { display: none; }
+.strip-chat-toggle { width: 30px; }
+.tab-tool-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 60;
+  width: 232px;
+  padding: 5px;
+  border: 1px solid var(--color-border);
+  border-radius: 10px;
+  background: var(--color-bg-card);
+  box-shadow: var(--shadow-lg);
+}
+.tab-tool-option {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.tab-tool-option small {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.tab-tool-option:hover:not(:disabled) { background: var(--color-bg-muted); }
+.tab-tool-option.active { background: var(--color-primary-soft); color: var(--color-primary); font-weight: 600; }
+.tab-tool-option:disabled { opacity: 0.45; cursor: not-allowed; }
+.tab-tool-sep { height: 1px; margin: 4px 6px; background: var(--color-border); }
+/* Menus grow out of their button. */
+.tab-tool-popover,
+.chat-form-popover { transform-origin: top right; }
+.popover-enter-active { transition: opacity 140ms ease, transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1); }
+.popover-leave-active { transition: opacity 100ms ease, transform 120ms ease; }
+.popover-enter-from,
+.popover-leave-to { opacity: 0; transform: translateY(-4px) scale(0.97); }
 .tab-tool-segment {
   display: flex;
   flex: none;
@@ -6286,8 +7039,113 @@ const showSearchPaperPopup = (paper: any) => {
   visibility: hidden;
   transition: transform 180ms ease, visibility 0s 180ms;
 }
+
+/* Floating chat: an overlay at the right that leaves the workbench width
+   alone. It starts below the tab strip so tab tools stay reachable. */
+.app-chat.floating {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  bottom: 10px;
+  width: min(var(--chat-content-width, 380px), calc(100% - 20px)) !important;
+  min-width: 0 !important;
+  z-index: 30;
+  pointer-events: none;
+}
+.app-chat.floating.below-tabs { top: 40px; }
+.app-chat.floating .app-chat-content {
+  width: 100%;
+  pointer-events: auto;
+  border: 1px solid var(--color-border);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--color-bg-card) 94%, transparent);
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.18), 0 2px 8px rgba(15, 23, 42, 0.08);
+  backdrop-filter: blur(18px) saturate(1.15);
+  -webkit-backdrop-filter: blur(18px) saturate(1.15);
+  transition: transform 200ms cubic-bezier(0.2, 0.8, 0.3, 1), opacity 160ms ease, visibility 0s;
+}
+.app-chat.floating.closed .app-chat-content {
+  transform: translateX(24px);
+  opacity: 0;
+  visibility: hidden;
+  transition: transform 160ms ease, opacity 140ms ease, visibility 0s 160ms;
+}
+.chat-float-resizer {
+  position: absolute;
+  top: 12px;
+  bottom: 12px;
+  left: -3px;
+  z-index: 25;
+  width: 7px;
+  cursor: col-resize;
+}
+.chat-float-resizer:hover { background: linear-gradient(90deg, transparent 2px, var(--color-primary-soft) 2px, var(--color-primary-soft) 5px, transparent 5px); }
+
+/* Experimental left dock: same slot as the side panel (CSS order keeps the
+   ChatPanel instance mounted when the form changes). */
+.app-body > .app-rail { order: -3; }
+.app-chat.dock-left { order: -2; }
+.resizer.chat-left-resizer { order: -1; }
+.app-chat.dock-left .app-chat-content {
+  left: 0;
+  right: auto;
+  border-left: none;
+  border-right: 1px solid var(--color-border);
+}
+.app-chat.dock-left.closed .app-chat-content { transform: translateX(-100%); }
+
+.chat-form-menu { position: relative; }
+.chat-form-trigger {
+  width: 30px;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--color-text-secondary);
+  cursor: pointer;
+}
+.chat-form-trigger:hover,
+.chat-form-trigger.active { background: var(--color-bg-muted); color: var(--color-text); }
+.chat-form-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: -36px;
+  z-index: 40;
+  width: 248px;
+  padding: 6px;
+  border: 1px solid var(--color-border);
+  border-radius: 12px;
+  background: var(--color-bg-card);
+  box-shadow: var(--shadow-lg);
+}
+.chat-form-popover-title {
+  padding: 4px 8px 6px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+}
+.chat-form-option {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+  padding: 7px 9px;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--color-text);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.chat-form-option small { color: var(--color-text-muted); font-size: 11px; line-height: 1.35; }
+.chat-form-option:hover { background: var(--color-bg-muted); }
+.chat-form-option.active { background: var(--color-primary-soft); color: var(--color-primary); font-weight: 600; }
 @media (prefers-reduced-motion: reduce) {
-  .app-chat-content, .app-chat.closed .app-chat-content, .app-sidebar { transition: none; }
+  .app-chat-content, .app-chat.closed .app-chat-content, .app-sidebar, .app-sidebar.closed { transition: none; }
 }
 .resizer {
   width: 4px;
@@ -6605,6 +7463,14 @@ const showSearchPaperPopup = (paper: any) => {
 .files-inline-list :deep(.section-divider) {
   padding: 0 8px;
 }
+.files-inline-list > .section-divider { gap: 2px; }
+.files-inline-list > .section-divider .divider-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 
 .workspace-panel { height: 100%; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .workspace-empty {
@@ -6726,6 +7592,20 @@ const showSearchPaperPopup = (paper: any) => {
   border-left: 1px solid var(--color-border);
   background: var(--color-bg-card);
 }
+/* Automatic sizing: the editor takes the width its line limit needs (the
+   CodeEditor publishes it), never more than 55%; the PDF gets the rest. Without
+   a line limit both panes share the width equally. */
+.workspace-latex-split.latex-split-auto > .workspace-code-editor {
+  flex: 0 1 var(--code-editor-preferred-width, 50%);
+  max-width: 55%;
+}
+.workspace-latex-split.latex-split-auto > .workspace-latex-preview-pane { flex: 1 1 0; }
+.workspace-latex-split.latex-split-editor-right > .workspace-code-editor { order: 3; }
+.workspace-latex-split.latex-split-editor-right > .workspace-latex-preview-pane {
+  order: 1;
+  border-left: none;
+  border-right: 1px solid var(--color-border);
+}
 .workspace-status-bar {
   display: flex;
   align-items: center;
@@ -6734,9 +7614,9 @@ const showSearchPaperPopup = (paper: any) => {
   padding: 4px 14px;
   border-top: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent);
   background: rgba(var(--color-bg-card-rgb), 0.55);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
-  color: color-mix(in srgb, var(--color-text-muted) 82%, transparent);
+  backdrop-filter: blur(10px) saturate(1.2);
+  -webkit-backdrop-filter: blur(10px) saturate(1.2);
+  color: var(--color-text-secondary);
   font-size: 11.5px;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -6744,11 +7624,64 @@ const showSearchPaperPopup = (paper: any) => {
   transition: color 0.15s ease, background 0.15s ease;
 }
 .workspace-status-bar:hover {
-  background: rgba(var(--color-bg-card-rgb), 0.8);
-  color: var(--color-text-muted);
+  background: rgba(var(--color-bg-card-rgb), 0.78);
 }
 .workspace-status-bar .status-spacer { flex: 1; }
 .workspace-status-bar .status-hint { opacity: 0.65; }
+.workspace-status-bar .status-muted { color: var(--color-text-muted); }
+.workspace-status-bar .status-item {
+  margin: -2px -6px;
+  padding: 2px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+.workspace-status-bar .status-item:hover {
+  background: rgba(var(--color-primary-rgb), 0.1);
+  color: var(--color-primary);
+}
+.workspace-status-bar .status-save {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 500;
+}
+.workspace-status-bar .status-save-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--color-success);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-success) 18%, transparent);
+  transition: background 0.2s ease, box-shadow 0.2s ease;
+}
+.workspace-status-bar .status-save.tone-busy .status-save-dot {
+  background: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(var(--color-primary-rgb), 0.18);
+  animation: status-save-pulse 1.2s ease-in-out infinite;
+}
+.workspace-status-bar .status-save.tone-pending .status-save-dot {
+  background: var(--color-primary);
+  box-shadow: 0 0 0 3px rgba(var(--color-primary-rgb), 0.18);
+}
+.workspace-status-bar .status-save.tone-warn { color: var(--color-error); }
+.workspace-status-bar .status-save.tone-warn .status-save-dot {
+  background: var(--color-error);
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.18);
+}
+.workspace-status-bar .status-save.tone-muted .status-save-dot {
+  background: var(--color-text-muted);
+  box-shadow: none;
+}
+@keyframes status-save-pulse {
+  50% { opacity: 0.45; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-status-bar .status-save.tone-busy .status-save-dot { animation: none; }
+}
 .workspace-status-bar .status-selection {
   padding: 1px 8px;
   border-radius: 999px;
@@ -7867,6 +8800,10 @@ const showSearchPaperPopup = (paper: any) => {
     width: 100%;
     flex-basis: 0;
   }
+  .workspace-latex-split.latex-split-auto > .workspace-code-editor {
+    flex: 1 1 0;
+    max-width: none;
+  }
   .workspace-latex-split > .latex-split-divider {
     flex: 0 0 10px;
     width: 100%;
@@ -7878,6 +8815,11 @@ const showSearchPaperPopup = (paper: any) => {
   .workspace-latex-split > .workspace-latex-preview-pane {
     border-top: 1px solid var(--color-border);
     border-left: none;
+  }
+  .workspace-latex-split.latex-split-editor-right > .workspace-latex-preview-pane {
+    border-top: none;
+    border-right: none;
+    border-bottom: 1px solid var(--color-border);
   }
   .latex-split-divider::before {
     inset: 4px 0;

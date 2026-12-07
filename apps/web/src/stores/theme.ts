@@ -8,8 +8,13 @@ export type BackgroundRotationMode = 'sequential' | 'random'
 
 export interface EditorSettings {
   theme: EditorThemeId
+  /** Code files. */
   fontSize: number
   markdownFontSize: number
+  /** Prose source files (LaTeX / Markdown editor). */
+  proseFontSize: number
+  /** Wrap prose files at this many characters (0 = pane width). Needs lineWrap. */
+  proseMaxLineWidth: number
   tabSize: number
   lineWrap: boolean
   lineNumbers: boolean
@@ -33,10 +38,14 @@ export interface ThemeSettings {
 
 const STORAGE_KEY = 'yarc-theme'
 
+export const PROSE_MAX_LINE_WIDTH_RANGE = { min: 60, max: 140 } as const
+
 const DEFAULT_EDITOR: EditorSettings = {
   theme: 'default',
   fontSize: 13,
   markdownFontSize: 14,
+  proseFontSize: 15,
+  proseMaxLineWidth: 88,
   tabSize: 2,
   lineWrap: true,
   lineNumbers: true,
@@ -65,6 +74,13 @@ const BACKGROUND_PRESETS: Record<string, string> = {
 export { BACKGROUND_PRESETS }
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
+
+/** 0 disables the limit; anything else is clamped to the supported range. */
+export const normalizeProseMaxLineWidth = (value: unknown) => {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_EDITOR.proseMaxLineWidth
+  if (value <= 0) return 0
+  return clamp(Math.round(value), PROSE_MAX_LINE_WIDTH_RANGE.min, PROSE_MAX_LINE_WIDTH_RANGE.max)
+}
 
 const normalizeHex = (color: string) => {
   const value = color.trim()
@@ -159,10 +175,17 @@ export const useThemeStore = defineStore('theme', () => {
     }
     if (theme.editor && typeof theme.editor === 'object') {
       const e = theme.editor
+      const fontSize = typeof e.fontSize === 'number' ? clamp(e.fontSize, 10, 24) : DEFAULT_EDITOR.fontSize
       editor.value = {
         theme: normalizeEditorTheme(e.theme),
-        fontSize: typeof e.fontSize === 'number' ? clamp(e.fontSize, 10, 24) : DEFAULT_EDITOR.fontSize,
+        fontSize,
         markdownFontSize: typeof e.markdownFontSize === 'number' ? clamp(e.markdownFontSize, 10, 24) : DEFAULT_EDITOR.markdownFontSize,
+        // Settings saved before the prose size existed: never shrink below the
+        // code size the user already chose.
+        proseFontSize: typeof e.proseFontSize === 'number'
+          ? clamp(e.proseFontSize, 10, 24)
+          : Math.max(DEFAULT_EDITOR.proseFontSize, fontSize),
+        proseMaxLineWidth: normalizeProseMaxLineWidth(e.proseMaxLineWidth),
         tabSize: typeof e.tabSize === 'number' ? clamp(e.tabSize, 2, 8) : DEFAULT_EDITOR.tabSize,
         lineWrap: typeof e.lineWrap === 'boolean' ? e.lineWrap : DEFAULT_EDITOR.lineWrap,
         lineNumbers: typeof e.lineNumbers === 'boolean' ? e.lineNumbers : DEFAULT_EDITOR.lineNumbers,

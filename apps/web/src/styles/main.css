@@ -50,6 +50,25 @@
   --mask-opacity-side: 0.76;
   --mask-opacity-card: 0.88;
   --mask-blur: 12px;
+  /* Default editor syntax palette (lib/editor-highlight.ts). Deep enough to
+     stay readable over the translucent background-image workspace. */
+  --syntax-keyword: var(--color-primary);
+  --syntax-heading: var(--color-primary);
+  --syntax-string: #0f7b6c;
+  --syntax-number: #c05621;
+  --syntax-comment: #868c97;
+  --syntax-function: #2f6bd8;
+  --syntax-type: #a86a12;
+  --syntax-property: #31598a;
+  --syntax-attribute: #a86a12;
+  --syntax-variable: var(--color-text);
+  --syntax-tag: #c2364b;
+  --syntax-link: #2f6bd8;
+  --syntax-meta: #8a909a;
+  --syntax-punctuation: #6b7280;
+  --syntax-bracket: #6b7280;
+  --syntax-invalid: #dc2626;
+  --syntax-gutter: #a1a1aa;
 }
 
 [data-theme="dark"] {
@@ -69,6 +88,23 @@
   --shadow: 0 1px 3px rgba(0,0,0,0.3);
   --shadow-md: 0 4px 6px rgba(0,0,0,0.3);
   --shadow-lg: 0 10px 15px rgba(0,0,0,0.4);
+  --syntax-keyword: color-mix(in srgb, var(--color-primary) 70%, #ffffff);
+  --syntax-heading: color-mix(in srgb, var(--color-primary) 70%, #ffffff);
+  --syntax-string: #63d3bd;
+  --syntax-number: #f5ad6e;
+  --syntax-comment: #7d838e;
+  --syntax-function: #7eaaff;
+  --syntax-type: #e6c072;
+  --syntax-property: #a3c4e6;
+  --syntax-attribute: #e6c072;
+  --syntax-variable: var(--color-text);
+  --syntax-tag: #f28b9b;
+  --syntax-link: #7eaaff;
+  --syntax-meta: #8a909a;
+  --syntax-punctuation: #9ca3af;
+  --syntax-bracket: #9ca3af;
+  --syntax-invalid: #f87171;
+  --syntax-gutter: #5f6670;
 }
 
 /* ── Reset & Base ──────────────────────────────────────────────────────────── */
@@ -130,8 +166,13 @@ body[data-app-background="on"] .app-header {
 
 /* Sidebar + chat: a touch heavier than the middle for separation */
 body[data-app-background="on"] .app-sidebar,
+body[data-app-background="on"] .app-rail,
 body[data-app-background="on"] .app-chat-content {
   background: rgba(var(--mask-rgb), var(--mask-opacity-side)) !important;
+}
+/* Floating chat sits over content: card-strength mask plus its own blur. */
+body[data-app-background="on"] .app-chat.floating .app-chat-content {
+  background: rgba(var(--mask-rgb), var(--mask-opacity-card)) !important;
 }
 body[data-app-background="on"] .app-sidebar.mobile-drawer,
 body[data-app-background="on"] .app-chat.mobile-drawer .app-chat-content {
@@ -360,6 +401,72 @@ body[data-app-background="on"] .mode-btn {
 .panel-leave-active { transition: opacity 0.13s ease, transform 0.13s ease; }
 .panel-enter-from { opacity: 0; transform: translateX(10px); }
 .panel-leave-to { opacity: 0; transform: translateX(-8px); }
+
+/* ── Layout switch animation (lib/view-transition.ts) ─────────────────────────
+   Names exist only while a switch animates, so the panes are not stacking
+   contexts at rest. Each pane glides between its old and new box; images are
+   cropped rather than stretched, so text never scales mid-flight. */
+.vt-layout .app-rail { view-transition-name: yarc-rail; }
+.vt-layout .app-header { view-transition-name: yarc-header; }
+.vt-layout .app-sidebar { view-transition-name: yarc-sidebar; }
+.vt-layout .app-main { view-transition-name: yarc-main; }
+.vt-layout .app-chat-content { view-transition-name: yarc-chat; }
+.vt-layout .workspace-editor-content > .workspace-code-editor { view-transition-name: yarc-editor; }
+/* The LaTeX PDF is an overlay that tracks the preview slot (LatexPreviewSurface). */
+.vt-layout .latex-preview-surface:not(.background) { view-transition-name: yarc-preview; }
+.vt-layout .workspace-md-preview-shell { view-transition-name: yarc-md-preview; }
+
+/* The snapshot animation replaces the panels' own slide transitions. */
+.vt-layout .app-sidebar,
+.vt-layout .app-chat,
+.vt-layout .app-chat-content,
+.vt-layout .sidebar-panel-enter-active,
+.vt-layout .sidebar-panel-leave-active,
+.vt-layout .workspace-view-enter-active,
+.vt-layout .workspace-view-leave-active { transition: none !important; }
+
+::view-transition-group(*) {
+  animation-duration: 240ms;
+  animation-timing-function: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+/* The old picture clears quickly so moving panes do not leave a ghost. */
+::view-transition-old(*) {
+  animation-duration: 110ms;
+  animation-timing-function: ease-out;
+}
+::view-transition-new(*) {
+  animation-duration: 200ms;
+  animation-timing-function: ease-out;
+}
+::view-transition-old(yarc-main),
+::view-transition-new(yarc-main),
+::view-transition-old(yarc-sidebar),
+::view-transition-new(yarc-sidebar),
+::view-transition-old(yarc-chat),
+::view-transition-new(yarc-chat) {
+  height: 100%;
+  object-fit: none;
+  object-position: left top;
+}
+/* Centred content (PDF page, capped text column) stays centred while the
+   pane resizes. */
+::view-transition-old(yarc-editor),
+::view-transition-new(yarc-editor),
+::view-transition-old(yarc-preview),
+::view-transition-new(yarc-preview),
+::view-transition-old(yarc-md-preview),
+::view-transition-new(yarc-md-preview) {
+  height: 100%;
+  object-fit: none;
+  object-position: center top;
+}
+::view-transition-group(yarc-main),
+::view-transition-group(yarc-editor),
+::view-transition-group(yarc-preview),
+::view-transition-group(yarc-md-preview) { overflow: clip; }
+/* Panels slide under the rail and header, never over them. */
+::view-transition-group(yarc-rail),
+::view-transition-group(yarc-header) { z-index: 10; }
 
 /* ── Responsive ────────────────────────────────────────────────────────────── */
 

@@ -1,19 +1,25 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import 'katex/dist/katex.min.css'
-import { EditorState, EditorSelection, Compartment } from '@codemirror/state'
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor } from '@codemirror/view'
-import * as Y from 'yjs'
-import { yCollab } from 'y-codemirror.next'
+import { EditorState, EditorSelection, Compartment, StateEffect, StateField, type Extension } from '@codemirror/state'
+import {
+  EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor,
+  rectangularSelection, crosshairCursor, showPanel, type ViewUpdate,
+} from '@codemirror/view'
+import type * as Y from 'yjs'
 import { defaultKeymap, history, historyKeymap, indentWithTab } from '@codemirror/commands'
 import {
-  search, searchKeymap, openSearchPanel, closeSearchPanel,
+  search, searchKeymap, openSearchPanel, closeSearchPanel, searchPanelOpen, highlightSelectionMatches,
   findNext, findPrevious, replaceNext, replaceAll,
   getSearchQuery, setSearchQuery, SearchQuery,
 } from '@codemirror/search'
 import type { Panel } from '@codemirror/view'
-import { bracketMatching, foldGutter, indentOnInput, indentUnit, LanguageDescription, StreamLanguage } from '@codemirror/language'
+import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, LanguageDescription, StreamLanguage } from '@codemirror/language'
 import { editorThemeExtension } from '@/lib/editor-highlight'
+import { minimalTextChange, nonHistoryAnnotations, yTextSync } from '@/lib/editor-ysync'
+import { editorDocumentCache } from '@/lib/editor-state-cache'
+import { outlineSections, type OutlineSection } from '@/lib/editor-outline'
+import { resolveGotoLine } from '@/lib/editor-goto-line'
 import { useThemeStore } from '@/stores/theme'
 import { javascript } from '@codemirror/lang-javascript'
 import { json } from '@codemirror/lang-json'
@@ -46,8 +52,26 @@ const props = withDefaults(defineProps<{
   tabSize?: number
   lineWrap?: boolean
   lineNumbers?: boolean
+  /**
+   * Wrap at this many characters instead of the pane width (0 = off; only with
+   * lineWrap). The text column is centred when the pane is wider, and the root
+   * exposes the width it needs as --code-editor-preferred-width.
+   */
+  maxLineWidth?: number
   markdownLive?: boolean
   collabYText?: Y.Text | null
+  /**
+   * Identity of the open document. When it changes, the current document's
+   * editor state (undo history, selection, folds, scroll) is cached and the new
+   * document's cached state is restored instead of remounting the editor.
+   */
+  docKey?: string
+  /**
+   * The parent is still loading the document named by docKey. The previous
+   * document stays on screen (read-only) until loading finishes, so switching
+   * files never flashes an empty or loading placeholder.
+   */
+  suspended?: boolean
 }>(), {
   language: 'plaintext',
   readonly: false,
@@ -55,7 +79,9 @@ const props = withDefaults(defineProps<{
   tabSize: 2,
   lineWrap: true,
   lineNumbers: true,
+  maxLineWidth: 0,
   markdownLive: false,
+  suspended: false,
 })
 
 const emit = defineEmits<{
@@ -71,10 +97,11 @@ const cursorLine = ref(1)
 const cursorColumn = ref(1)
 const selectedChars = ref(0)
 const selectedWords = ref(0)
+const cursorCount = ref(1)
 
 const editorOuter = ref<HTMLDivElement>()
 const host = ref<HTMLDivElement>()
-const minimap = ref<HTMLDivElement>()
+const overviewRail = ref<HTMLDivElement>()
 const latexCompletionMenu = ref<HTMLDivElement>()
 const latexCompletionVisible = ref(false)
 const latexCompletionItems = ref<LatexCompletionItem[]>([])
@@ -83,9 +110,12 @@ const latexCompletionFrom = ref(0)
 const latexCompletionTo = ref(0)
 const latexCompletionTop = ref(0)
 const latexCompletionLeft = ref(0)
-const minimapCanvas = ref<HTMLCanvasElement>()
+const overviewCanvas = ref<HTMLCanvasElement>()
 const view = shallowRef<EditorView>()
-const minimapViewportStyle = ref<Record<string, string>>({ top: '0px', height: '100%' })
+const overviewThumbStyle = ref<Record<string, string>>({ top: '0px', height: '0px' })
+const overviewScrollable = ref(false)
+const overviewDragging = ref(false)
+const overviewTitle = ref('')
 
 const themeStore = useThemeStore()
 const themeConf = new Compartment()
@@ -97,13 +127,34 @@ const wrapConf = new Compartment()
 const gutterConf = new Compartment()
 const collabConf = new Compartment()
 const markdownLiveConf = new Compartment()
+const lineWidthConf = new Compartment()
 const markdownLiveExtension = () => props.language === 'markdown' && props.markdownLive
   ? [markdownLivePreview, EditorView.theme({ '&': { '--editor-markdown-font-size': `${themeStore.editor.markdownFontSize}px` } })]
   : []
 
 const fontTheme = (size: number) => EditorView.theme({ '&': { fontSize: `${size}px` } })
+
+// .cm-line has 6px + 2px horizontal padding (CodeMirror default).
+const LINE_PADDING_PX = 8
+const lineWidthLimit = () => (props.lineWrap && props.maxLineWidth > 0 ? props.maxLineWidth : 0)
+const lineWidthExtension = (chars: number) => chars > 0
+  ? EditorView.theme({
+      // Grow up to the limit; the scroller centres gutter + text in wider panes.
+      '.cm-scroller': { justifyContent: 'center' },
+      '.cm-content': { flexGrow: '1', maxWidth: `calc(${chars}ch + ${LINE_PADDING_PX}px)` },
+    })
+  : []
 const tabExtension = (n: number) => [EditorState.tabSize.of(n), indentUnit.of(' '.repeat(n))]
-const gutterExtension = (on: boolean) => (on ? [lineNumbers(), highlightActiveLineGutter(), foldGutter()] : [])
+
+// Chevron fold markers; CSS shows them on gutter hover (always for folded lines).
+const foldMarker = (open: boolean) => {
+  const marker = document.createElement('span')
+  marker.className = `cmx-fold-marker ${open ? 'is-open' : 'is-folded'}`
+  marker.title = open ? '折叠' : '展开'
+  marker.innerHTML = '<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>'
+  return marker
+}
+const gutterExtension = (on: boolean) => (on ? [lineNumbers(), highlightActiveLineGutter(), foldGutter({ markerDOM: foldMarker })] : [])
 
 // Reuse the already-installed language packs to highlight fenced code blocks in markdown.
 const mdCodeLanguages = [
@@ -292,9 +343,17 @@ function isDark() {
   return document.documentElement.getAttribute('data-theme') === 'dark'
 }
 
+// Undo history stays in CodeMirror (and therefore in the cached EditorState);
+// the binding keeps remote LiveFile edits out of it.
 function collabExtension() {
-  return props.collabYText ? yCollab(props.collabYText, null) : []
+  return props.collabYText ? yTextSync(props.collabYText) : []
 }
+
+const editableExtension = () => [
+  EditorView.editable.of(!props.readonly),
+  // While suspended the old document is still shown; block edits to it.
+  EditorState.readOnly.of(props.readonly || props.suspended),
+]
 
 // ── Lightweight LaTeX completion ─────────────────────────────────────────────
 // Keep this local instead of adding a second language package: CodeMirror does
@@ -535,6 +594,8 @@ const ICONS = {
   swap: '<polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/>',
   replaceOne: '<path d="M11 4H4v7"/><path d="M4 4l7 7"/><rect x="13" y="13" width="8" height="8" rx="1"/>',
   replaceAll: '<rect x="3" y="3" width="8" height="8" rx="1"/><rect x="13" y="13" width="8" height="8" rx="1"/><path d="M11 11l2 2"/>',
+  goto: '<line x1="4" y1="9" x2="20" y2="9"/><line x1="4" y1="15" x2="20" y2="15"/><line x1="10" y1="3" x2="8" y2="21"/><line x1="16" y1="3" x2="14" y2="21"/>',
+  enter: '<polyline points="9 10 4 15 9 20"/><path d="M20 4v7a4 4 0 0 1-4 4H4"/>',
 }
 
 function createFindPanel(view: EditorView): Panel {
@@ -598,6 +659,31 @@ function createFindPanel(view: EditorView): Panel {
   searchInput.onkeyup = commit
   searchInput.onchange = commit
   searchWrap.appendChild(searchInput)
+
+  // "current/total" like VS Code; capped so huge documents stay responsive.
+  const matchCount = document.createElement('span')
+  matchCount.className = 'cmx-find-count'
+  matchCount.setAttribute('aria-live', 'polite')
+  searchWrap.appendChild(matchCount)
+  const refreshMatchCount = () => {
+    const current = getSearchQuery(view.state)
+    if (!current.search || !current.valid) {
+      matchCount.textContent = ''
+      matchCount.classList.remove('empty')
+      return
+    }
+    const selection = view.state.selection.main
+    const cursor = current.getCursor(view.state)
+    let total = 0
+    let active = 0
+    for (let match = cursor.next(); !match.done; match = cursor.next()) {
+      total++
+      if (match.value.from === selection.from && match.value.to === selection.to) active = total
+      if (total >= 9999) break
+    }
+    matchCount.textContent = total ? (active ? `${active}/${total}` : `${total}`) : '无结果'
+    matchCount.classList.toggle('empty', !total)
+  }
 
   const caseBtn = textToggle('Aa', '区分大小写', query.caseSensitive)
   const wordBtn = textToggle('W', '全词匹配', query.wholeWord)
@@ -670,8 +756,11 @@ function createFindPanel(view: EditorView): Panel {
     mount: () => {
       searchInput.focus()
       searchInput.select()
+      refreshMatchCount()
     },
     update: (update) => {
+      const queryChanged = update.transactions.some(tr => tr.effects.some(effect => effect.is(setSearchQuery)))
+      if (queryChanged || update.docChanged || update.selectionSet) refreshMatchCount()
       for (const tr of update.transactions) {
         for (const effect of tr.effects) {
           if (effect.is(setSearchQuery)) {
@@ -698,18 +787,122 @@ function openFindPanel(withReplace: boolean) {
   openSearchPanel(v)
 }
 
-function buildExtensions() {
+// ── Go to line (Ctrl+G) ──
+// Floating panel in the find panel's style instead of CodeMirror's stock dialog.
+const setGotoLineOpen = StateEffect.define<boolean>()
+
+function createGotoLinePanel(view: EditorView): Panel {
+  const dom = document.createElement('div')
+  dom.className = 'cmx-find cmx-goto'
+  const row = document.createElement('div')
+  row.className = 'cmx-find-row'
+
+  const field = document.createElement('div')
+  field.className = 'cmx-find-field'
+  field.appendChild(svgIcon(ICONS.goto, 14))
+  const input = document.createElement('input')
+  input.type = 'text'
+  input.inputMode = 'numeric'
+  input.placeholder = `行号，或 行:列（共 ${view.state.doc.lines} 行）`
+  input.setAttribute('aria-label', '跳转到行')
+  input.setAttribute('main-field', 'true')
+  input.oninput = () => field.classList.remove('invalid')
+  field.appendChild(input)
+  row.appendChild(field)
+
+  const close = () => {
+    view.dispatch({ effects: setGotoLineOpen.of(false) })
+    view.focus()
+  }
+  const go = () => {
+    const currentLine = view.state.doc.lineAt(view.state.selection.main.head).number
+    const target = resolveGotoLine(input.value, view.state.doc, currentLine)
+    if (target === null) {
+      field.classList.add('invalid')
+      return
+    }
+    view.dispatch({
+      selection: EditorSelection.cursor(target),
+      effects: [setGotoLineOpen.of(false), EditorView.scrollIntoView(target, { y: 'center' })],
+      userEvent: 'select',
+    })
+    view.focus()
+  }
+  const button = (icon: keyof typeof ICONS, title: string, onclick: () => void, extraClass = '') => {
+    const btn = document.createElement('button')
+    btn.type = 'button'
+    btn.className = `cmx-find-btn ${extraClass}`.trim()
+    btn.title = title
+    btn.setAttribute('aria-label', title)
+    btn.appendChild(svgIcon(ICONS[icon]))
+    btn.onclick = onclick
+    return btn
+  }
+  row.appendChild(button('enter', '跳转 (Enter)', go))
+  row.appendChild(button('close', '关闭 (Esc)', close, 'cmx-find-close'))
+  dom.appendChild(row)
+
+  dom.onkeydown = (event: KeyboardEvent) => {
+    if (event.key === 'Enter') {
+      event.preventDefault()
+      go()
+    } else if (event.key === 'Escape') {
+      event.preventDefault()
+      close()
+    }
+  }
+
+  return {
+    dom,
+    top: true,
+    mount: () => {
+      input.value = String(view.state.doc.lineAt(view.state.selection.main.head).number)
+      input.focus()
+      input.select()
+    },
+  }
+}
+
+const gotoLineField = StateField.define<boolean>({
+  create: () => false,
+  update(open, tr) {
+    for (const effect of tr.effects) if (effect.is(setGotoLineOpen)) open = effect.value
+    return open
+  },
+  provide: field => showPanel.from(field, open => (open ? createGotoLinePanel : null)),
+})
+
+function openGotoLine(target: EditorView | undefined = view.value) {
+  if (!target) return false
+  if (target.state.field(gotoLineField, false)) {
+    const input = target.dom.querySelector<HTMLInputElement>('.cmx-goto input')
+    input?.focus()
+    input?.select()
+  } else {
+    target.dispatch({ effects: setGotoLineOpen.of(true) })
+  }
+  return true
+}
+
+function buildExtensions(withCollab = true): Extension[] {
   return [
     gutterConf.of(gutterExtension(props.lineNumbers)),
     history(),
     drawSelection(),
     dropCursor(),
+    // Multiple cursors: Ctrl+D, Ctrl+Shift+L, Ctrl+Alt+↑/↓, Ctrl+click,
+    // and Alt+drag for rectangular (column) selections.
+    EditorState.allowMultipleSelections.of(true),
+    rectangularSelection(),
+    crosshairCursor(),
     indentOnInput(),
     bracketMatching(),
     highlightActiveLine(),
+    highlightSelectionMatches({ minSelectionLength: 2, maxMatches: 300 }),
     themeConf.of(editorThemeExtension(themeStore.editor.theme, isDark())),
     EditorView.domEventHandlers({ keydown: handleEditorKeydown }),
     search({ top: true, createPanel: createFindPanel }),
+    gotoLineField,
     keymap.of([
       {
         key: 'Mod-s',
@@ -727,7 +920,11 @@ function buildExtensions() {
           return true
         },
       },
+      // VS Code muscle memory: Ctrl+G jumps to a line; F3 / Enter find the next match.
+      { key: 'Mod-g', preventDefault: true, run: openGotoLine },
+      { key: 'Mod-Alt-g', preventDefault: true, run: openGotoLine },
       ...searchKeymap,
+      ...foldKeymap,
       ...defaultKeymap,
       ...historyKeymap,
       indentWithTab,
@@ -736,30 +933,73 @@ function buildExtensions() {
     fontConf.of(fontTheme(props.fontSize)),
     tabConf.of(tabExtension(props.tabSize)),
     wrapConf.of(props.lineWrap ? EditorView.lineWrapping : []),
+    lineWidthConf.of(lineWidthExtension(lineWidthLimit())),
     languageConf.of(languageExtension(props.language)),
-    editableConf.of([
-      EditorView.editable.of(!props.readonly),
-      EditorState.readOnly.of(props.readonly),
-    ]),
-    collabConf.of(collabExtension()),
+    editableConf.of(editableExtension()),
+    collabConf.of(withCollab ? collabExtension() : []),
     markdownLiveConf.of(markdownLiveExtension()),
-    EditorView.updateListener.of((update) => {
-      if (update.docChanged) {
-        // The LiveFile Y.Text observer already publishes collaborative changes
-        // to the parent. Do not flatten that same document a second time here.
-        if (!props.collabYText) {
-          const value = update.state.doc.toString()
-          if (value !== props.modelValue) emit('update:modelValue', value)
-        }
-        scheduleMinimapDraw(true)
-      }
-      if (update.docChanged || update.selectionSet) {
-        updateCursorStats(update.state)
-        if (props.language === 'latex') refreshLatexCompletion(update.view)
-      }
-    }),
+    EditorView.updateListener.of(onEditorUpdate),
   ]
 }
+
+function onEditorUpdate(update: ViewUpdate) {
+  if (update.docChanged) {
+    // The Y.Text binding publishes collaborative changes to the parent; only
+    // plain documents report through v-model.
+    if (!props.collabYText) {
+      const value = update.state.doc.toString()
+      if (value !== props.modelValue) emit('update:modelValue', value)
+    }
+    if (update.transactions.some(tr => tr.isUserEvent('input') || tr.isUserEvent('delete'))) pauseCaretAnimation()
+    outlineDirty = true
+    searchMarksDirty = true
+    scheduleOverviewDraw(true)
+  }
+  if (update.docChanged || update.selectionSet) {
+    updateCursorStats(update.state)
+    if (props.language === 'latex') refreshLatexCompletion(update.view)
+    if (!update.docChanged) scheduleOverviewDraw()
+  }
+  if (searchPanelOpen(update.startState) !== searchPanelOpen(update.state)
+    || update.transactions.some(tr => tr.effects.some(effect => effect.is(setSearchQuery)))) {
+    searchMarksDirty = true
+    scheduleOverviewDraw()
+  }
+  if (update.geometryChanged) {
+    scheduleOverviewDraw(true)
+    measurePreferredWidth()
+  }
+}
+
+// Width the editor needs to show maxLineWidth characters without wrapping
+// earlier: gutters + text column + overview rail. Lets a split layout size the
+// editor pane to its content and hand the rest to the other pane.
+const preferredWidth = ref(0)
+const preferredWidthStyle = computed(() => (preferredWidth.value > 0
+  ? { '--code-editor-preferred-width': `${preferredWidth.value}px` }
+  : undefined))
+
+function measurePreferredWidth() {
+  const editor = view.value
+  if (!editor) return
+  const chars = lineWidthLimit()
+  if (!chars) {
+    preferredWidth.value = 0
+    return
+  }
+  editor.requestMeasure({
+    key: preferredWidthMeasureKey,
+    read: (v) => {
+      const gutters = v.dom.querySelector<HTMLElement>('.cm-gutters')?.offsetWidth ?? 0
+      const rail = overviewRail.value?.offsetWidth ?? 0
+      return Math.ceil(gutters + chars * v.defaultCharacterWidth + LINE_PADDING_PX + rail + 2)
+    },
+    write: (width) => {
+      if (width !== preferredWidth.value) preferredWidth.value = width
+    },
+  })
+}
+const preferredWidthMeasureKey = {}
 
 // Same CJK-aware counting as the parent's document stats: CJK per codepoint,
 // latin runs per word.
@@ -775,6 +1015,7 @@ function updateCursorStats(state: EditorState) {
   const line = state.doc.lineAt(main.head)
   cursorLine.value = line.number
   cursorColumn.value = main.head - line.from + 1
+  cursorCount.value = state.selection.ranges.length
   let chars = 0
   let words = 0
   for (const range of state.selection.ranges) {
@@ -787,114 +1028,295 @@ function updateCursorStats(state: EditorState) {
   emit('cursor', cursorLine.value, cursorColumn.value)
 }
 
-const cssVar = (name: string, fallback: string) => {
-  const value = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
-  return value || fallback
+// ── Smooth caret ──
+// The primary caret glides between explicit moves (clicks, arrows, jumps) but
+// follows typing instantly, like VS Code's "explicit" smooth caret mode.
+const shell = ref<HTMLDivElement>()
+let caretTimer: number | undefined
+function pauseCaretAnimation() {
+  const element = shell.value
+  if (!element) return
+  element.classList.add('caret-still')
+  if (caretTimer !== undefined) window.clearTimeout(caretTimer)
+  caretTimer = window.setTimeout(() => {
+    caretTimer = undefined
+    element.classList.remove('caret-still')
+  }, 220)
 }
 
-const minimapLineColor = (line: string, colors: string[]) => {
-  const trimmed = line.trim()
-  if (!trimmed) return colors[0]
-  if (/^(\/\/|#|<!--|\*)/.test(trimmed)) return colors[1]
-  if (/^([<{]|[-*]\s|\d+\.)/.test(trimmed)) return colors[2]
-  if (/["'`].*["'`]$/.test(trimmed)) return colors[3]
-  return colors[4]
+// ── Document switching ──
+// One EditorView lives for the whole session. Switching files swaps whole
+// EditorStates, so every document keeps its own undo history, selection, folds
+// and scroll position, and the view never remounts or flashes.
+type ScrollSnapshot = ReturnType<EditorView['scrollSnapshot']>
+
+/** docKey currently on screen; null until the first document is shown. */
+let displayedKey: string | undefined | null = null
+let displayedYText: Y.Text | null = null
+
+const incomingText = () => (props.collabYText ? props.collabYText.toString() : props.modelValue)
+
+function stashDocument(editor: EditorView) {
+  if (!displayedKey) return
+  editorDocumentCache.set(displayedKey, { state: editor.state, scroll: editor.scrollSnapshot() })
 }
 
-let minimapFrame: number | undefined
-let minimapTimer: number | undefined
-let minimapResizeObserver: ResizeObserver | undefined
+function showDocument(editor: EditorView) {
+  stashDocument(editor)
+  const key = props.docKey
+  const cached = key ? editorDocumentCache.get(key) : undefined
+  const text = incomingText()
+  let state: EditorState
+  let scroll: ScrollSnapshot | undefined
+  if (cached) {
+    // Rebuild the configuration for this editor instance and catch up with
+    // edits made while the document was in the background (agent, other
+    // tabs). History, folds and selection survive both.
+    const patch = minimalTextChange(cached.state.doc.toString(), text)
+    const tr = cached.state.update({
+      changes: patch ?? undefined,
+      effects: StateEffect.reconfigure.of(buildExtensions()),
+      annotations: nonHistoryAnnotations(),
+    })
+    state = tr.state
+    scroll = cached.scroll?.map(tr.changes)
+  } else {
+    state = EditorState.create({ doc: text, extensions: buildExtensions() })
+  }
 
-function scheduleMinimapDraw(afterInput = false) {
-  if (minimapTimer !== undefined) window.clearTimeout(minimapTimer)
-  minimapTimer = undefined
-  if (minimapFrame !== undefined) window.cancelAnimationFrame(minimapFrame)
-  minimapFrame = undefined
+  pauseCaretAnimation()
+  hideLatexCompletion()
+  editor.setState(state)
+  displayedKey = key
+  displayedYText = props.collabYText ?? null
+  if (scroll) editor.dispatch({ effects: scroll })
+  else editor.scrollDOM.scrollTo({ top: 0, left: 0 })
+  if (props.language === 'latex' || props.language === 'markdown') {
+    editor.dispatch({ effects: focusLatexMathPreview.of(editor.hasFocus) })
+  }
+  outlineDirty = true
+  searchMarksDirty = true
+  updateCursorStats(editor.state)
+  scheduleOverviewDraw()
+  // setState does not notify update listeners; the gutter may have resized.
+  measurePreferredWidth()
+}
+
+function reconcileDocument() {
+  const editor = view.value
+  // Keep the previous document until the parent has finished loading.
+  if (!editor || props.suspended) return
+  if (props.docKey !== displayedKey) {
+    showDocument(editor)
+    return
+  }
+  const ytext = props.collabYText ?? null
+  if (ytext !== displayedYText) {
+    // Same document, new live binding (opened, reconnected or dropped).
+    const patch = minimalTextChange(editor.state.doc.toString(), incomingText())
+    displayedYText = ytext
+    editor.dispatch({
+      changes: patch ?? undefined,
+      effects: collabConf.reconfigure(collabExtension()),
+      annotations: nonHistoryAnnotations(),
+    })
+    return
+  }
+  if (!ytext) {
+    const patch = minimalTextChange(editor.state.doc.toString(), props.modelValue)
+    if (patch) editor.dispatch({ changes: patch, annotations: nonHistoryAnnotations() })
+  }
+}
+
+// ── Overview rail ──
+// A slim overview ruler that doubles as the vertical scrollbar: section
+// landmarks (Markdown/LaTeX), search matches and cursors are drawn at their
+// document position, and the thumb shows the visible viewport.
+const MAX_SEARCH_MARKS = 2000
+let overviewFrame: number | undefined
+let overviewTimer: number | undefined
+let overviewResizeObserver: ResizeObserver | undefined
+let outlineDirty = true
+let searchMarksDirty = true
+let outlineCache: OutlineSection[] = []
+let searchMarks: number[] = []
+let overviewGrabOffset = 0
+
+function scheduleOverviewDraw(afterInput = false) {
+  if (overviewTimer !== undefined) window.clearTimeout(overviewTimer)
+  overviewTimer = undefined
+  if (overviewFrame !== undefined) window.cancelAnimationFrame(overviewFrame)
+  overviewFrame = undefined
   const schedule = () => {
-    minimapFrame = window.requestAnimationFrame(() => {
-      minimapFrame = undefined
-      drawMinimap()
-      updateMinimapViewport()
+    overviewFrame = window.requestAnimationFrame(() => {
+      overviewFrame = undefined
+      drawOverview()
+      updateOverviewThumb()
     })
   }
-  // Canvas sampling is not part of the keystroke's critical path. Scroll thumb
-  // updates remain frame-synchronous and do not repaint the document canvas.
-  if (afterInput) minimapTimer = window.setTimeout(() => { minimapTimer = undefined; schedule() }, 120)
+  // Re-scanning the document is not part of a keystroke's critical path.
+  if (afterInput) overviewTimer = window.setTimeout(() => { overviewTimer = undefined; schedule() }, 140)
   else schedule()
 }
 
-function drawMinimap() {
-  const canvas = minimapCanvas.value
-  const rail = minimap.value
-  if (!canvas || !rail) return
+function refreshOverviewData(state: EditorState) {
+  if (outlineDirty) {
+    outlineCache = outlineSections(state.doc.iterLines(), props.language)
+    outlineDirty = false
+  }
+  if (searchMarksDirty) {
+    searchMarks = []
+    const query = getSearchQuery(state)
+    if (searchPanelOpen(state) && query.search && query.valid) {
+      const cursor = query.getCursor(state)
+      for (let match = cursor.next(); !match.done && searchMarks.length < MAX_SEARCH_MARKS; match = cursor.next()) {
+        searchMarks.push(match.value.from)
+      }
+    }
+    searchMarksDirty = false
+  }
+}
+
+/** Rail y coordinate (px) of a document position, in scrollHeight proportion. */
+function overviewY(editor: EditorView, pos: number, railHeight: number) {
+  const scrollHeight = Math.max(1, editor.scrollDOM.scrollHeight)
+  return ((editor.documentPadding.top + editor.lineBlockAt(pos).top) / scrollHeight) * railHeight
+}
+
+function drawOverview() {
+  const canvas = overviewCanvas.value
+  const rail = overviewRail.value
+  const editor = view.value
+  if (!canvas || !rail || !editor) return
 
   const rect = rail.getBoundingClientRect()
   if (!rect.width || !rect.height) return
-
   const dpr = window.devicePixelRatio || 1
   const width = Math.max(1, Math.floor(rect.width * dpr))
   const height = Math.max(1, Math.floor(rect.height * dpr))
   if (canvas.width !== width) canvas.width = width
   if (canvas.height !== height) canvas.height = height
-  canvas.style.width = `${rect.width}px`
-  canvas.style.height = `${rect.height}px`
-
   const ctx = canvas.getContext('2d')
   if (!ctx) return
   ctx.setTransform(1, 0, 0, 1, 0, 0)
   ctx.clearRect(0, 0, width, height)
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
 
-  // Read the palette once per draw, not once per sampled line.
-  const colors = [cssVar('--color-border', '#e4e4e7'), cssVar('--color-text-muted', '#a1a1aa'),
-    cssVar('--color-primary', '#6366f1'), cssVar('--color-success', '#22c55e'), cssVar('--color-text-secondary', '#71717a')]
-  const doc = view.value?.state.doc
-  if (!doc) return
-  const total = doc.lines
-  const maxMarks = Math.max(1, Math.floor(rect.height * 1.8))
-  const step = Math.max(1, Math.ceil(total / maxMarks))
-  const minPitch = 4
-  const denseRows = Math.max(total, Math.ceil(rect.height / minPitch))
-  const isShortFile = total < denseRows
-  const linePitch = isShortFile
-    ? minPitch
-    : Math.max(1, rect.height / total)
-  const lineHeight = isShortFile
-    ? 2
-    : Math.max(1, Math.min(3, linePitch * 0.72))
-  const topPadding = isShortFile ? 8 : 0
-  const usableWidth = Math.max(12, rect.width - 14)
+  const { state } = editor
+  refreshOverviewData(state)
+  const styles = getComputedStyle(document.documentElement)
+  const color = (name: string, fallback: string) => styles.getPropertyValue(name).trim() || fallback
+  const primary = color('--color-primary', '#6366f1')
+  const secondary = color('--color-text-secondary', '#71717a')
+  const warning = color('--color-warning', '#f59e0b')
+  const w = rect.width
+  const yAt = (pos: number) => Math.min(rect.height - 2, overviewY(editor, pos, rect.height))
 
-  for (let i = 0; i < total; i += step) {
-    const line = doc.line(i + 1).text
-    const trimmedLength = line.trim().length
-    const y = isShortFile
-      ? topPadding + i * linePitch
-      : Math.min(rect.height - lineHeight, i * linePitch)
-    if (y > rect.height - lineHeight) break
-    const w = Math.max(4, Math.min(usableWidth, 4 + Math.sqrt(trimmedLength) * 5.8))
-    ctx.globalAlpha = trimmedLength ? 0.34 : 0.10
-    ctx.fillStyle = minimapLineColor(line, colors)
-    ctx.fillRect(7, y, w, lineHeight)
+  // Section landmarks; top-level headings are the widest and use the accent.
+  for (const section of outlineCache) {
+    if (section.line > state.doc.lines) continue
+    const y = yAt(state.doc.line(section.line).from)
+    ctx.globalAlpha = section.level === 1 ? 0.85 : 0.5
+    ctx.fillStyle = section.level === 1 ? primary : secondary
+    const span = section.level === 1 ? w - 4 : section.level === 2 ? (w - 4) * 0.66 : (w - 4) * 0.42
+    ctx.fillRect(2, y, span, section.level === 1 ? 2.5 : 2)
   }
+
+  // Search matches on the right half; skip marks that would overdraw.
+  ctx.globalAlpha = 0.95
+  ctx.fillStyle = warning
+  let lastY = -10
+  for (const pos of searchMarks) {
+    const y = yAt(pos)
+    if (y - lastY < 1) continue
+    lastY = y
+    ctx.fillRect(w / 2, y, w / 2 - 2, 2)
+  }
+
+  // Cursors across the full width.
   ctx.globalAlpha = 1
+  ctx.fillStyle = primary
+  for (const range of state.selection.ranges) ctx.fillRect(1, yAt(range.head), w - 2, 2)
 }
 
-function updateMinimapViewport() {
+function updateOverviewThumb() {
   const scroller = view.value?.scrollDOM
-  const rail = minimap.value
+  const rail = overviewRail.value
   if (!scroller || !rail) return
-
   const railHeight = rail.clientHeight
-  const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-  if (!railHeight || maxScroll <= 0) {
-    minimapViewportStyle.value = { top: '0px', height: `${railHeight}px` }
+  const { scrollHeight, clientHeight, scrollTop } = scroller
+  overviewScrollable.value = scrollHeight > clientHeight + 1
+  if (!railHeight || !overviewScrollable.value) {
+    overviewThumbStyle.value = { top: '0px', height: '0px' }
     return
   }
+  const thumbHeight = Math.max(24, (clientHeight / scrollHeight) * railHeight)
+  const top = Math.min(railHeight - thumbHeight, (scrollTop / scrollHeight) * railHeight)
+  overviewThumbStyle.value = { top: `${top}px`, height: `${thumbHeight}px` }
+}
 
-  const handleHeight = Math.max(24, Math.min(railHeight, (scroller.clientHeight / scroller.scrollHeight) * railHeight))
-  const top = (scroller.scrollTop / maxScroll) * (railHeight - handleHeight)
-  minimapViewportStyle.value = { top: `${top}px`, height: `${handleHeight}px` }
+function scrollFromOverview(clientY: number) {
+  const scroller = view.value?.scrollDOM
+  const rail = overviewRail.value
+  if (!scroller || !rail) return
+  const rect = rail.getBoundingClientRect()
+  const top = clientY - rect.top - overviewGrabOffset
+  scroller.scrollTop = (top / Math.max(1, rect.height)) * scroller.scrollHeight
+  updateOverviewThumb()
+}
+
+function handleOverviewPointerDown(event: PointerEvent) {
+  const rail = overviewRail.value
+  if (event.button !== 0 || !rail || !overviewScrollable.value) return
+  event.preventDefault()
+  const rect = rail.getBoundingClientRect()
+  const y = event.clientY - rect.top
+  const thumbTop = parseFloat(overviewThumbStyle.value.top) || 0
+  const thumbHeight = parseFloat(overviewThumbStyle.value.height) || 0
+  // Grabbing the thumb keeps the grab point; clicking the track centers the
+  // thumb there and keeps dragging from that point.
+  overviewGrabOffset = y >= thumbTop && y <= thumbTop + thumbHeight ? y - thumbTop : thumbHeight / 2
+  overviewDragging.value = true
+  overviewTitle.value = ''
+  rail.setPointerCapture(event.pointerId)
+  scrollFromOverview(event.clientY)
+}
+
+function handleOverviewPointerMove(event: PointerEvent) {
+  if (overviewDragging.value) {
+    scrollFromOverview(event.clientY)
+    return
+  }
+  updateOverviewTitle(event.clientY)
+}
+
+function handleOverviewPointerUp(event: PointerEvent) {
+  if (!overviewDragging.value) return
+  overviewDragging.value = false
+  if (overviewRail.value?.hasPointerCapture(event.pointerId)) overviewRail.value.releasePointerCapture(event.pointerId)
+}
+
+// Hovering near a section landmark names it in the tooltip.
+function updateOverviewTitle(clientY: number) {
+  const editor = view.value
+  const rail = overviewRail.value
+  let title = ''
+  if (editor && rail && outlineCache.length) {
+    const rect = rail.getBoundingClientRect()
+    const pointer = clientY - rect.top
+    let bestLine = 0
+    let bestDistance = 6
+    for (const section of outlineCache) {
+      if (section.line > editor.state.doc.lines) continue
+      const distance = Math.abs(overviewY(editor, editor.state.doc.line(section.line).from, rect.height) - pointer)
+      if (distance < bestDistance) {
+        bestLine = section.line
+        bestDistance = distance
+      }
+    }
+    if (bestLine) title = editor.state.doc.line(bestLine).text.trim().replace(/^#+\s*/, '').slice(0, 80)
+  }
+  if (title !== overviewTitle.value) overviewTitle.value = title
 }
 
 function getScrollLine() {
@@ -912,7 +1334,7 @@ function scrollToLine(line: number, behavior: ScrollBehavior = 'auto') {
   const lineNumber = Math.min(v.state.doc.lines, Math.max(1, Math.round(line)))
   const block = v.lineBlockAt(v.state.doc.line(lineNumber).from)
   scroller.scrollTo({ top: Math.max(0, block.top), behavior })
-  updateMinimapViewport()
+  updateOverviewThumb()
 }
 
 let scrollFrame: number | undefined
@@ -920,46 +1342,26 @@ function handleEditorScroll() {
   if (scrollFrame !== undefined) return
   scrollFrame = window.requestAnimationFrame(() => {
     scrollFrame = undefined
-    updateMinimapViewport()
+    updateOverviewThumb()
     if (latexCompletionVisible.value) positionLatexCompletion()
     emit('scroll', getScrollLine())
   })
 }
 
-function scrollFromMinimap(clientY: number) {
-  const scroller = view.value?.scrollDOM
-  const rail = minimap.value
-  if (!scroller || !rail) return
-
-  const rect = rail.getBoundingClientRect()
-  const ratio = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)))
-  const maxScroll = Math.max(0, scroller.scrollHeight - scroller.clientHeight)
-  scroller.scrollTop = ratio * maxScroll
-  updateMinimapViewport()
-}
-
-const onMinimapPointerMove = (e: PointerEvent) => scrollFromMinimap(e.clientY)
-const onMinimapPointerUp = () => {
-  window.removeEventListener('pointermove', onMinimapPointerMove)
-  window.removeEventListener('pointerup', onMinimapPointerUp)
-}
-
-function handleMinimapPointerDown(e: PointerEvent) {
-  e.preventDefault()
-  scrollFromMinimap(e.clientY)
-  window.addEventListener('pointermove', onMinimapPointerMove)
-  window.addEventListener('pointerup', onMinimapPointerUp)
-}
-
 onMounted(() => {
+  // Start from an empty placeholder (without the Y.Text binding, whose
+  // document must match); reconcileDocument shows the real document as soon as
+  // the parent is not loading.
   view.value = new EditorView({
     parent: host.value!,
-    state: EditorState.create({ doc: props.collabYText?.toString() ?? props.modelValue, extensions: buildExtensions() }),
+    state: EditorState.create({ doc: '', extensions: buildExtensions(false) }),
   })
   view.value.scrollDOM.addEventListener('scroll', handleEditorScroll, { passive: true })
-  minimapResizeObserver = new ResizeObserver(() => scheduleMinimapDraw())
-  if (minimap.value) minimapResizeObserver.observe(minimap.value)
-  scheduleMinimapDraw()
+  reconcileDocument()
+  overviewResizeObserver = new ResizeObserver(() => scheduleOverviewDraw())
+  if (overviewRail.value) overviewResizeObserver.observe(overviewRail.value)
+  scheduleOverviewDraw()
+  measurePreferredWidth()
   updateCursorStats(view.value.state)
   // CodeMirror's dark flag only affects a few built-in defaults; keep it in sync.
   themeObserver = new MutationObserver(syncEditorTheme)
@@ -971,27 +1373,32 @@ function syncEditorTheme() {
   view.value?.dispatch({
     effects: themeConf.reconfigure(editorThemeExtension(themeStore.editor.theme, isDark())),
   })
-  scheduleMinimapDraw()
+  scheduleOverviewDraw()
 }
 
-watch(() => props.modelValue, (value) => {
-  const v = view.value
-  if (!v || props.collabYText) return
-  if (value === v.state.doc.toString()) return
-  v.dispatch({ changes: { from: 0, to: v.state.doc.length, insert: value } })
-  scheduleMinimapDraw()
+watch([() => props.readonly, () => props.suspended], ([readonly]) => {
+  if (readonly) hideLatexCompletion()
+  view.value?.dispatch({ effects: editableConf.reconfigure(editableExtension()) })
 })
 
-watch(() => props.collabYText, (ytext) => {
-  const v = view.value
-  if (!v) return
-  const nextDoc = ytext?.toString() ?? props.modelValue
-  v.dispatch({
-    changes: { from: 0, to: v.state.doc.length, insert: nextDoc },
-    effects: collabConf.reconfigure(collabExtension()),
-  })
-  scheduleMinimapDraw()
+// Registered before the document watcher so a combined file + language change
+// is applied once, by the document swap.
+watch(() => props.language, (lang) => {
+  if (lang !== 'latex') hideLatexCompletion()
+  const editor = view.value
+  if (!editor || props.suspended || props.docKey !== displayedKey) return
+  outlineDirty = true
+  editor.dispatch({ effects: [languageConf.reconfigure(languageExtension(lang)), markdownLiveConf.reconfigure(markdownLiveExtension())] })
+  if (lang === 'latex' || lang === 'markdown') {
+    editor.dispatch({ effects: focusLatexMathPreview.of(editor.hasFocus) })
+  }
+  scheduleOverviewDraw()
 })
+
+watch(
+  [() => props.docKey, () => props.collabYText, () => props.suspended, () => props.modelValue],
+  reconcileDocument,
+)
 
 // Give command completion priority: resume the formula preview once its menu
 // closes, rather than placing two floating panels on top of each other.
@@ -999,33 +1406,15 @@ watch(latexCompletionVisible, (visible) => {
   view.value?.dispatch({ effects: blockLatexMathPreview.of(visible) })
 })
 
-watch(() => props.language, (lang) => {
-  const editor = view.value
-  editor?.dispatch({ effects: [languageConf.reconfigure(languageExtension(lang)), markdownLiveConf.reconfigure(markdownLiveExtension())] })
-  if (lang !== 'latex') hideLatexCompletion()
-  if (editor && (lang === 'latex' || lang === 'markdown')) {
-    editor.dispatch({ effects: focusLatexMathPreview.of(editor.hasFocus) })
-  }
-})
-
 watch([() => props.markdownLive, () => themeStore.editor.markdownFontSize], () => {
   view.value?.dispatch({ effects: markdownLiveConf.reconfigure(markdownLiveExtension()) })
-})
-
-watch(() => props.readonly, (ro) => {
-  if (ro) hideLatexCompletion()
-  view.value?.dispatch({
-    effects: editableConf.reconfigure([
-      EditorView.editable.of(!ro),
-      EditorState.readOnly.of(ro),
-    ]),
-  })
 })
 
 watch(() => themeStore.editor.theme, syncEditorTheme)
 
 watch(() => props.fontSize, (size) => {
   view.value?.dispatch({ effects: fontConf.reconfigure(fontTheme(size)) })
+  measurePreferredWidth()
 })
 
 watch(() => props.tabSize, (n) => {
@@ -1034,6 +1423,11 @@ watch(() => props.tabSize, (n) => {
 
 watch(() => props.lineWrap, (on) => {
   view.value?.dispatch({ effects: wrapConf.reconfigure(on ? EditorView.lineWrapping : []) })
+})
+
+watch([() => props.lineWrap, () => props.maxLineWidth], () => {
+  view.value?.dispatch({ effects: lineWidthConf.reconfigure(lineWidthExtension(lineWidthLimit())) })
+  measurePreferredWidth()
 })
 
 watch(() => props.lineNumbers, (on) => {
@@ -1053,6 +1447,8 @@ const setCursorPosition = (lineNumber: number, columnNumber = 1) => {
 defineExpose({
   openSearch: () => openFindPanel(false),
   openReplace: () => openFindPanel(true),
+  openGotoLine: () => openGotoLine(),
+  focus: () => view.value?.focus(),
   getScrollLine,
   scrollToLine,
   getCursorPosition: () => ({ line: cursorLine.value, column: cursorColumn.value }),
@@ -1060,25 +1456,38 @@ defineExpose({
 })
 
 onBeforeUnmount(() => {
+  // Keep this document's state for the next editor instance (e.g. after an
+  // image or PDF was shown in between).
+  if (view.value) stashDocument(view.value)
   themeObserver?.disconnect()
-  minimapResizeObserver?.disconnect()
-  if (minimapFrame !== undefined) window.cancelAnimationFrame(minimapFrame)
-  if (minimapTimer !== undefined) window.clearTimeout(minimapTimer)
+  overviewResizeObserver?.disconnect()
+  if (overviewFrame !== undefined) window.cancelAnimationFrame(overviewFrame)
+  if (overviewTimer !== undefined) window.clearTimeout(overviewTimer)
   if (scrollFrame !== undefined) window.cancelAnimationFrame(scrollFrame)
-  window.removeEventListener('pointermove', onMinimapPointerMove)
-  window.removeEventListener('pointerup', onMinimapPointerUp)
+  if (caretTimer !== undefined) window.clearTimeout(caretTimer)
   view.value?.scrollDOM.removeEventListener('scroll', handleEditorScroll)
   view.value?.destroy()
 })
 </script>
 
 <template>
-  <div ref="editorOuter" class="code-editor-outer">
-    <div class="code-editor-shell">
-      <div ref="host" class="code-editor" />
-      <div ref="minimap" class="code-minimap" title="拖动或点击可快速跳转" @pointerdown="handleMinimapPointerDown">
-        <canvas ref="minimapCanvas" class="code-minimap-canvas" />
-        <div class="code-minimap-thumb" :style="minimapViewportStyle" />
+  <div ref="editorOuter" class="code-editor-outer" :class="{ 'is-suspended': suspended }" :style="preferredWidthStyle">
+    <div class="code-editor-progress" aria-hidden="true" />
+    <div ref="shell" class="code-editor-shell">
+      <div ref="host" class="code-editor" :class="{ wraps: lineWrap }" />
+      <div
+        ref="overviewRail"
+        class="code-overview"
+        :class="{ dragging: overviewDragging, scrollable: overviewScrollable }"
+        :title="overviewTitle || '拖动滚动，点击跳转'"
+        @pointerdown="handleOverviewPointerDown"
+        @pointermove="handleOverviewPointerMove"
+        @pointerup="handleOverviewPointerUp"
+        @pointercancel="handleOverviewPointerUp"
+        @pointerleave="overviewTitle = ''"
+      >
+        <canvas ref="overviewCanvas" class="code-overview-canvas" />
+        <div class="code-overview-thumb" :style="overviewThumbStyle" />
       </div>
     </div>
     <div
@@ -1104,7 +1513,15 @@ onBeforeUnmount(() => {
         <span class="latex-completion-detail">{{ latexKindLabel(item.kind) }} · {{ item.detail }}</span>
       </button>
     </div>
-    <slot name="statusbar" :line="cursorLine" :column="cursorColumn" :selected="selectedChars" :selected-words="selectedWords" />
+    <slot
+      name="statusbar"
+      :line="cursorLine"
+      :column="cursorColumn"
+      :selected="selectedChars"
+      :selected-words="selectedWords"
+      :cursors="cursorCount"
+      :open-goto-line="() => openGotoLine()"
+    />
   </div>
 </template>
 
@@ -1121,6 +1538,7 @@ onBeforeUnmount(() => {
   flex: 1;
   min-height: 0;
   overflow: hidden;
+  transition: opacity 160ms ease;
 }
 .code-editor {
   flex: 1;
@@ -1135,48 +1553,126 @@ onBeforeUnmount(() => {
   overflow: auto;
   scroll-padding-bottom: var(--editor-scroll-bottom-gap, min(42vh, 360px));
 }
-.code-minimap {
-  position: relative;
-  width: 74px;
-  min-width: 74px;
-  height: 100%;
-  border-left: 1px solid rgba(var(--color-primary-rgb), 0.08);
-  background: transparent;
+
+/* Slow loads only: quick file switches complete before these delays, so the
+   previous document is replaced in place without any visible flicker. */
+.is-suspended .code-editor-shell {
+  opacity: 0.6;
+  transition-delay: 180ms;
+}
+.code-editor-progress {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 12;
+  height: 2px;
+  overflow: hidden;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+.code-editor-progress::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -35%;
+  width: 35%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--color-primary), transparent);
+}
+.is-suspended .code-editor-progress {
+  opacity: 1;
+  transition-delay: 180ms;
+}
+.is-suspended .code-editor-progress::after { animation: code-editor-progress 1.1s ease-in-out infinite; }
+@keyframes code-editor-progress {
+  from { left: -35%; }
+  to { left: 100%; }
+}
+
+/* Smooth caret: glide between explicit moves, follow typing instantly. */
+.code-editor :deep(.cm-cursor-primary) {
+  transition:
+    left 90ms cubic-bezier(0.22, 0.8, 0.3, 1),
+    top 90ms cubic-bezier(0.22, 0.8, 0.3, 1),
+    height 90ms ease;
+}
+.code-editor-shell.caret-still .code-editor :deep(.cm-cursor-primary) { transition: none; }
+@media (prefers-reduced-motion: reduce) {
+  .code-editor :deep(.cm-cursor-primary) { transition: none; }
+}
+
+/* Fold chevrons appear on gutter hover; folded lines keep theirs visible. */
+.code-editor :deep(.cm-foldGutter .cm-gutterElement) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 5px 0 1px;
+}
+.code-editor :deep(.cmx-fold-marker) {
+  display: inline-flex;
+  color: var(--color-text-muted);
   cursor: pointer;
+  opacity: 0;
+  transition: opacity 140ms ease, color 140ms ease, transform 160ms ease;
+}
+.code-editor :deep(.cm-gutters:hover .cmx-fold-marker) { opacity: 1; }
+.code-editor :deep(.cmx-fold-marker:hover) { color: var(--color-text); }
+.code-editor :deep(.cmx-fold-marker.is-folded) {
+  color: var(--color-primary);
+  opacity: 1;
+  transform: rotate(-90deg);
+}
+
+/* Overview rail: replaces the native vertical scrollbar on desktop. */
+.code-overview {
+  position: relative;
+  flex: 0 0 14px;
+  width: 14px;
+  height: 100%;
+  overflow: hidden;
+  border-left: 1px solid transparent;
   user-select: none;
   touch-action: none;
-  overflow: hidden;
-  opacity: 0.62;
-  transition: opacity var(--transition), background var(--transition), border-color var(--transition);
+  transition: background 160ms ease, border-color 160ms ease;
 }
-.code-minimap:hover {
-  border-left-color: rgba(var(--color-primary-rgb), 0.18);
-  background: rgba(var(--color-bg-card-rgb), 0.14);
-  opacity: 0.92;
+.code-overview:hover,
+.code-overview.dragging {
+  border-left-color: rgba(var(--color-primary-rgb), 0.1);
+  background: rgba(var(--color-bg-card-rgb), 0.3);
 }
-.code-minimap-canvas {
+.code-overview-canvas {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
-}
-.code-minimap-thumb {
-  position: absolute;
-  left: 4px;
-  right: 4px;
-  min-height: 24px;
-  border: 1px solid rgba(var(--color-primary-rgb), 0.22);
-  border-radius: 5px;
-  background: rgba(var(--color-primary-rgb), 0.06);
-  box-shadow: none;
   pointer-events: none;
 }
-.code-minimap:hover .code-minimap-thumb {
-  border-color: rgba(var(--color-primary-rgb), 0.38);
-  background: rgba(var(--color-primary-rgb), 0.10);
+.code-overview-thumb {
+  position: absolute;
+  left: 3px;
+  right: 3px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--color-text) 14%, transparent);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 200ms ease, background 160ms ease, left 160ms ease, right 160ms ease;
+}
+.code-overview.scrollable .code-overview-thumb { opacity: 1; }
+.code-overview:hover .code-overview-thumb {
+  left: 2px;
+  right: 2px;
+  background: color-mix(in srgb, var(--color-text) 22%, transparent);
+}
+.code-overview.dragging .code-overview-thumb { background: color-mix(in srgb, var(--color-primary) 45%, transparent); }
+@media (min-width: 901px) {
+  .code-editor :deep(.cm-scroller::-webkit-scrollbar) { width: 0; height: 6px; }
+  .code-editor.wraps :deep(.cm-scroller) { scrollbar-width: none; }
 }
 @media (max-width: 900px) {
-  .code-minimap { display: none; }
+  .code-overview { display: none; }
 }
 
 /* Custom find/replace panel (createFindPanel). */
@@ -1291,6 +1787,20 @@ onBeforeUnmount(() => {
   color: var(--color-error);
 }
 .code-editor :deep(.cmx-find-replace-row .cmx-find-field input) { width: 170px; }
+.code-editor :deep(.cmx-find-count) {
+  flex-shrink: 0;
+  padding: 0 2px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.code-editor :deep(.cmx-find-count.empty) { color: var(--color-error); }
+.code-editor :deep(.cmx-goto .cmx-find-field input) { width: 230px; }
+.code-editor :deep(.cmx-find-field.invalid) {
+  border-color: var(--color-error);
+  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.14);
+}
 @keyframes cmx-find-in {
   from { opacity: 0; transform: translateY(-6px); }
   to { opacity: 1; transform: translateY(0); }

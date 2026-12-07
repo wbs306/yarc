@@ -24,6 +24,20 @@ export const paperTabKey = (paperId: string) => `paper:${paperId}`
 // Same paths in different workspaces are different tabs.
 export const fileTabKey = (file: Pick<WorkspaceRecentFile, 'projectId' | 'path'>) => `file:${workspaceFileKey(file)}`
 
+/** Workspace identity of a file tab key, or null for other keys. */
+export const parseFileTabKey = (key: string): Pick<WorkspaceRecentFile, 'projectId' | 'path'> | null => {
+  if (!key.startsWith('file:')) return null
+  try {
+    const value: unknown = JSON.parse(key.slice('file:'.length))
+    if (!Array.isArray(value) || value.length !== 2) return null
+    const [projectId, path] = value as unknown[]
+    if ((projectId !== null && typeof projectId !== 'string') || typeof path !== 'string') return null
+    return { projectId, path }
+  } catch {
+    return null
+  }
+}
+
 export const parseTabOrder = (raw: string | null): string[] => {
   try {
     const parsed: unknown = raw ? JSON.parse(raw) : []
