@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import 'katex/dist/katex.min.css'
 import { EditorState, EditorSelection, Compartment, StateEffect, StateField, type Extension } from '@codemirror/state'
 import {
@@ -18,7 +18,7 @@ import { bracketMatching, foldGutter, foldKeymap, indentOnInput, indentUnit, Lan
 import { editorThemeExtension } from '@/lib/editor-highlight'
 import { minimalTextChange, nonHistoryAnnotations, yTextSync } from '@/lib/editor-ysync'
 import { editorDocumentCache } from '@/lib/editor-state-cache'
-import { outlineSections, type OutlineSection } from '@/lib/editor-outline'
+import { documentSymbols, outlineSections, type DocumentSymbol, type DocumentSymbolKind, type OutlineSection } from '@/lib/editor-outline'
 import { resolveGotoLine } from '@/lib/editor-goto-line'
 import { useThemeStore } from '@/stores/theme'
 import { javascript } from '@codemirror/lang-javascript'
@@ -34,15 +34,22 @@ import { vue } from '@codemirror/lang-vue'
 import { pairedStrongRule } from '@/lib/markdown-strong'
 import { markdownLivePreview } from '@/lib/markdown-live-preview'
 import { latexKeymap } from '@/lib/latex-keymap'
+import { editorDiagnosticLines, editorDiagnostics, setEditorDiagnostics, type EditorDiagnosticSet } from '@/lib/editor-diagnostics'
 import { deleteEditorPair, insertEditorPair } from '@/lib/editor-pairs'
 import { blockLatexMathPreview, focusLatexMathPreview, hideLatexMathPreview, latexMathPreview, markdownMathPreview } from '@/lib/latex-math-preview'
 import {
   LATEX_COMMANDS,
   LATEX_ENVIRONMENTS,
   LATEX_PACKAGES,
+  citationCompletionItems,
   filterLatexCompletionItems,
+  labelCompletionItems,
+  macroCompletionItems,
+  withExtraCompletionItems,
   type LatexCompletionItem,
 } from '@/lib/latex-completion'
+import { parseLatexSource, type LatexFileSymbols } from '@/lib/latex-project-index'
+import type { Text } from '@codemirror/state'
 
 const props = withDefaults(defineProps<{
   modelValue: string
@@ -72,6 +79,13 @@ const props = withDefaults(defineProps<{
    * files never flashes an empty or loading placeholder.
    */
   suspended?: boolean
+  /** Compiler diagnostics for this document (keyed by build + file); null = none. */
+  diagnostics?: EditorDiagnosticSet | null
+  /**
+   * LaTeX labels, citation keys and macros from the document's other files
+   * (the open file itself is read live from the editor).
+   */
+  latexSymbols?: LatexFileSymbols | null
 }>(), {
   language: 'plaintext',
   readonly: false,
@@ -82,11 +96,15 @@ const props = withDefaults(defineProps<{
   maxLineWidth: 0,
   markdownLive: false,
   suspended: false,
+  diagnostics: null,
+  latexSymbols: null,
 })
 
 const emit = defineEmits<{
   'update:modelValue': [value: string]
   save: []
+  /** Ctrl/⌘+Enter in a LaTeX document: the parent recompiles. */
+  run: []
   scroll: [line: number]
   cursor: [line: number, column: number]
 }>()
@@ -355,6 +373,75 @@ const editableExtension = () => [
   EditorState.readOnly.of(props.readonly || props.suspended),
 ]
 
+// ── Go to symbol (Ctrl+Shift+O) ──
+// A filterable list of the document's sections, floats and labels, opened at
+// the symbol that contains the cursor.
+const SYMBOL_KIND_LABEL: Record<DocumentSymbolKind, string> = {
+  section: '章节', label: '标签', figure: '图', table: '表', caption: '标题',
+}
+const symbolPickerOpen = ref(false)
+const symbolQuery = ref('')
+const symbolIndex = ref(0)
+const symbolItems = shallowRef<DocumentSymbol[]>([])
+const symbolInput = ref<HTMLInputElement>()
+const symbolList = ref<HTMLDivElement>()
+const filteredSymbols = computed(() => {
+  const query = symbolQuery.value.trim().toLowerCase()
+  if (!query) return symbolItems.value
+  return symbolItems.value.filter((item) => item.title.toLowerCase().includes(query) || SYMBOL_KIND_LABEL[item.kind] === query)
+})
+watch(symbolQuery, () => { symbolIndex.value = 0 })
+watch(symbolIndex, () => {
+  void nextTick(() => symbolList.value?.querySelector('.symbol-picker-item.active')?.scrollIntoView({ block: 'nearest' }))
+})
+
+function openSymbolPicker() {
+  const editor = view.value
+  if (!editor || (props.language !== 'latex' && props.language !== 'markdown')) return false
+  const items = documentSymbols(editor.state.doc.iterLines(), props.language)
+  const cursorLine = editor.state.doc.lineAt(editor.state.selection.main.head).number
+  symbolItems.value = items
+  symbolQuery.value = ''
+  let current = 0
+  items.forEach((item, index) => { if (item.line <= cursorLine) current = index })
+  symbolIndex.value = current
+  symbolPickerOpen.value = true
+  hideLatexCompletion()
+  void nextTick(() => symbolInput.value?.focus())
+  return true
+}
+
+function closeSymbolPicker(refocus = true) {
+  if (!symbolPickerOpen.value) return
+  symbolPickerOpen.value = false
+  if (refocus) view.value?.focus()
+}
+
+function jumpToSymbol(symbol: DocumentSymbol | undefined) {
+  const editor = view.value
+  if (!editor || !symbol) return
+  const line = editor.state.doc.line(Math.min(symbol.line, editor.state.doc.lines))
+  editor.dispatch({
+    selection: EditorSelection.cursor(line.from),
+    effects: EditorView.scrollIntoView(line.from, { y: 'start', yMargin: 48 }),
+  })
+  closeSymbolPicker()
+}
+
+function handleSymbolKeydown(event: KeyboardEvent) {
+  const count = filteredSymbols.value.length
+  if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    event.preventDefault()
+    if (count) symbolIndex.value = (symbolIndex.value + (event.key === 'ArrowDown' ? 1 : count - 1)) % count
+  } else if (event.key === 'Enter' && !event.isComposing) {
+    event.preventDefault()
+    jumpToSymbol(filteredSymbols.value[symbolIndex.value])
+  } else if (event.key === 'Escape') {
+    event.preventDefault()
+    closeSymbolPicker()
+  }
+}
+
 // ── Lightweight LaTeX completion ─────────────────────────────────────────────
 // Keep this local instead of adding a second language package: CodeMirror does
 // not ship a stable LaTeX grammar, while command/environment completion can be
@@ -375,26 +462,40 @@ const latexKindLabel = (kind: LatexCompletionItem['kind']) => {
   }
 }
 
-const documentCompletionItems = (view: EditorView, kind: 'reference' | 'citation'): LatexCompletionItem[] => {
-  const text = view.state.doc.toString()
-  const pattern = kind === 'reference'
-    ? /\\label\{([^}]+)\}/g
-    : /(?:\\bibitem(?:\[[^\]]*\])?\{|@[A-Za-z]+\s*\{)([^,}\s]+)/g
-  const seen = new Set<string>()
-  const items: LatexCompletionItem[] = []
-  for (const match of text.matchAll(pattern)) {
-    const label = match[1]?.trim()
-    if (!label || seen.has(label)) continue
-    seen.add(label)
-    items.push({
-      label,
-      detail: kind === 'reference' ? '当前文档标签' : '当前文档文献键',
-      kind,
-      insert: label,
-    })
+// The open file is parsed live; the parent supplies the other files of the
+// same document. While typing, a parse up to 1.5 s old is reused (labels and
+// macros rarely change mid-command; a large file takes a few ms to scan).
+let currentFileSymbols: { doc: Text; time: number; symbols: LatexFileSymbols } | null = null
+const currentLatexSymbols = (editor: EditorView) => {
+  const doc = editor.state.doc
+  const now = performance.now()
+  if (!currentFileSymbols || (currentFileSymbols.doc !== doc && now - currentFileSymbols.time > 1500)) {
+    currentFileSymbols = { doc, time: now, symbols: parseLatexSource(doc.toString(), '') }
   }
-  return items
+  return currentFileSymbols.symbols
 }
+
+const documentCompletionItems = (editor: EditorView, kind: 'reference' | 'citation' | 'command' | 'environment'): LatexCompletionItem[] => {
+  const own = currentLatexSymbols(editor)
+  const other = props.latexSymbols
+  switch (kind) {
+    case 'reference':
+      return withExtraCompletionItems(labelCompletionItems(own.labels, true), labelCompletionItems(other?.labels ?? []))
+    case 'citation':
+      return withExtraCompletionItems(citationCompletionItems(own.citations), citationCompletionItems(other?.citations ?? []))
+    case 'command':
+    case 'environment': {
+      const builtIn = kind === 'command' ? LATEX_COMMANDS : LATEX_ENVIRONMENTS
+      return withExtraCompletionItems(builtIn, [
+        ...macroCompletionItems(own.macros, kind),
+        ...macroCompletionItems(other?.macros ?? [], kind),
+      ])
+    }
+  }
+}
+
+/** The key being typed in a comma-separated argument (\cite{a, b|}). */
+const lastArgumentKey = (argument: string) => argument.split(',').pop()?.trimStart() ?? ''
 
 const getLatexCompletionContext = (editor: EditorView, force = false): LatexCompletionContext | null => {
   if (props.language !== 'latex' || props.readonly) return null
@@ -407,7 +508,7 @@ const getLatexCompletionContext = (editor: EditorView, force = false): LatexComp
   if (environmentMatch) {
     const query = environmentMatch[1]
     return {
-      items: filterLatexCompletionItems(LATEX_ENVIRONMENTS, query).slice(0, 40),
+      items: filterLatexCompletionItems(documentCompletionItems(editor, 'environment'), query).slice(0, 40),
       from: position - query.length,
       to: position,
     }
@@ -423,9 +524,10 @@ const getLatexCompletionContext = (editor: EditorView, force = false): LatexComp
     }
   }
 
-  const referenceMatch = before.match(/\\(?:ref|pageref)\{([^}]*)$/)
-  if (referenceMatch) {
-    const query = referenceMatch[1]
+  // \ref \eqref \pageref \autoref \cref \Cref \nameref \vref \labelcref (not \href).
+  const referenceMatch = before.match(/\\([A-Za-z]*ref)\*?\{([^}]*)$/)
+  if (referenceMatch && referenceMatch[1] !== 'href') {
+    const query = lastArgumentKey(referenceMatch[2])
     return {
       items: filterLatexCompletionItems(documentCompletionItems(editor, 'reference'), query).slice(0, 40),
       from: position - query.length,
@@ -433,9 +535,10 @@ const getLatexCompletionContext = (editor: EditorView, force = false): LatexComp
     }
   }
 
-  const citationMatch = before.match(/\\(?:cite|parencite|textcite)\{([^}]*)$/)
+  // \cite \citep \citet \parencite \textcite \autocite \nocite … with optional [..][..].
+  const citationMatch = before.match(/\\[A-Za-z]*cite[A-Za-z]*\*?(?:\[[^\]]*\]){0,2}\{([^}]*)$/)
   if (citationMatch) {
-    const query = citationMatch[1].split(',').pop()?.trim() || ''
+    const query = lastArgumentKey(citationMatch[1])
     return {
       items: filterLatexCompletionItems(documentCompletionItems(editor, 'citation'), query).slice(0, 40),
       from: position - query.length,
@@ -447,7 +550,7 @@ const getLatexCompletionContext = (editor: EditorView, force = false): LatexComp
   if (commandMatch) {
     const query = commandMatch[1]
     return {
-      items: filterLatexCompletionItems(LATEX_COMMANDS, query).slice(0, 50),
+      items: filterLatexCompletionItems(documentCompletionItems(editor, 'command'), query).slice(0, 50),
       from: position - query.length - 1,
       to: position,
     }
@@ -502,10 +605,18 @@ const applyLatexCompletion = (index = latexCompletionIndex.value) => {
   if (!editor || !item) return
 
   const from = latexCompletionFrom.value
-  const to = latexCompletionTo.value
-  const cursor = from + Math.min(item.cursorOffset ?? item.insert.length, item.insert.length)
+  // An environment brings its own closing brace; replace the auto-paired one.
+  const to = item.kind === 'environment' && editor.state.sliceDoc(latexCompletionTo.value, latexCompletionTo.value + 1) === '}'
+    ? latexCompletionTo.value + 1
+    : latexCompletionTo.value
+  // Multi-line inserts (\begin … \end) keep the current line's indentation.
+  const indent = /^[ \t]*/.exec(editor.state.doc.lineAt(from).text)?.[0] ?? ''
+  const offset = Math.min(item.cursorOffset ?? item.insert.length, item.insert.length)
+  const indented = (text: string) => (indent ? text.replace(/\n/g, `\n${indent}`) : text)
+  const insert = indented(item.insert)
+  const cursor = from + indented(item.insert.slice(0, offset)).length
   editor.dispatch({
-    changes: { from, to, insert: item.insert },
+    changes: { from, to, insert },
     selection: EditorSelection.cursor(cursor),
     scrollIntoView: true,
     userEvent: 'input.complete',
@@ -903,12 +1014,22 @@ function buildExtensions(withCollab = true): Extension[] {
     EditorView.domEventHandlers({ keydown: handleEditorKeydown }),
     search({ top: true, createPanel: createFindPanel }),
     gotoLineField,
+    editorDiagnostics,
     keymap.of([
       {
         key: 'Mod-s',
         preventDefault: true,
         run: () => {
           emit('save')
+          return true
+        },
+      },
+      {
+        // Overleaf's recompile shortcut; elsewhere it stays "insert blank line".
+        key: 'Mod-Enter',
+        run: () => {
+          if (props.language !== 'latex') return false
+          emit('run')
           return true
         },
       },
@@ -922,6 +1043,8 @@ function buildExtensions(withCollab = true): Extension[] {
       },
       // VS Code muscle memory: Ctrl+G jumps to a line; F3 / Enter find the next match.
       { key: 'Mod-g', preventDefault: true, run: openGotoLine },
+      // Ctrl+Shift+O: go to a section, figure, table or label (LaTeX / Markdown).
+      { key: 'Mod-Shift-o', run: () => openSymbolPicker() },
       { key: 'Mod-Alt-g', preventDefault: true, run: openGotoLine },
       ...searchKeymap,
       ...foldKeymap,
@@ -1086,6 +1209,7 @@ function showDocument(editor: EditorView) {
 
   pauseCaretAnimation()
   hideLatexCompletion()
+  currentFileSymbols = null
   editor.setState(state)
   displayedKey = key
   displayedYText = props.collabYText ?? null
@@ -1094,12 +1218,19 @@ function showDocument(editor: EditorView) {
   if (props.language === 'latex' || props.language === 'markdown') {
     editor.dispatch({ effects: focusLatexMathPreview.of(editor.hasFocus) })
   }
+  applyDiagnostics(editor)
   outlineDirty = true
   searchMarksDirty = true
   updateCursorStats(editor.state)
   scheduleOverviewDraw()
   // setState does not notify update listeners; the gutter may have resized.
   measurePreferredWidth()
+}
+
+// The same key again is a no-op, so a cached document keeps markers that have
+// followed its edits since the build.
+function applyDiagnostics(editor: EditorView) {
+  editor.dispatch({ effects: setEditorDiagnostics.of(props.diagnostics ?? { key: '', items: [] }) })
 }
 
 function reconcileDocument() {
@@ -1220,6 +1351,14 @@ function drawOverview() {
     ctx.fillStyle = section.level === 1 ? primary : secondary
     const span = section.level === 1 ? w - 4 : section.level === 2 ? (w - 4) * 0.66 : (w - 4) * 0.42
     ctx.fillRect(2, y, span, section.level === 1 ? 2.5 : 2)
+  }
+
+  // Compiler errors / warnings at the left edge.
+  const errorColor = color('--color-error', '#ef4444')
+  ctx.globalAlpha = 0.9
+  for (const { from, diagnostic } of editorDiagnosticLines(state)) {
+    ctx.fillStyle = diagnostic.severity === 'error' ? errorColor : warning
+    ctx.fillRect(0, yAt(from), 4, 3)
   }
 
   // Search matches on the right half; skip marks that would overdraw.
@@ -1400,6 +1539,14 @@ watch(
   reconcileDocument,
 )
 
+// Only for the document on screen; a pending swap applies them itself.
+watch(() => props.diagnostics, () => {
+  const editor = view.value
+  if (!editor || props.suspended || props.docKey !== displayedKey) return
+  applyDiagnostics(editor)
+  scheduleOverviewDraw()
+})
+
 // Give command completion priority: resume the formula preview once its menu
 // closes, rather than placing two floating panels on top of each other.
 watch(latexCompletionVisible, (visible) => {
@@ -1448,6 +1595,7 @@ defineExpose({
   openSearch: () => openFindPanel(false),
   openReplace: () => openFindPanel(true),
   openGotoLine: () => openGotoLine(),
+  openSymbols: () => openSymbolPicker(),
   focus: () => view.value?.focus(),
   getScrollLine,
   scrollToLine,
@@ -1513,6 +1661,38 @@ onBeforeUnmount(() => {
         <span class="latex-completion-detail">{{ latexKindLabel(item.kind) }} · {{ item.detail }}</span>
       </button>
     </div>
+    <div v-if="symbolPickerOpen" class="symbol-picker" role="dialog" aria-label="跳转到符号" @mousedown.stop>
+      <input
+        ref="symbolInput"
+        v-model="symbolQuery"
+        class="symbol-picker-input"
+        :placeholder="language === 'latex' ? '跳转到章节、图表或标签…' : '跳转到标题…'"
+        aria-label="筛选符号"
+        spellcheck="false"
+        @keydown="handleSymbolKeydown"
+        @blur="closeSymbolPicker(false)"
+      />
+      <div ref="symbolList" class="symbol-picker-list" role="listbox">
+        <button
+          v-for="(item, index) in filteredSymbols"
+          :key="`${item.line}-${item.kind}-${index}`"
+          type="button"
+          class="symbol-picker-item"
+          :class="{ active: index === symbolIndex }"
+          role="option"
+          :aria-selected="index === symbolIndex"
+          @mousedown.prevent="jumpToSymbol(item)"
+          @mousemove="symbolIndex = index"
+        >
+          <span class="symbol-kind" :class="`is-${item.kind}`">{{ SYMBOL_KIND_LABEL[item.kind] }}</span>
+          <span class="symbol-title" :style="{ paddingLeft: `${(item.level - 1) * 14}px` }">{{ item.title }}</span>
+          <span class="symbol-line">{{ item.line }}</span>
+        </button>
+        <div v-if="!filteredSymbols.length" class="symbol-picker-empty">
+          {{ symbolItems.length ? '没有匹配项' : language === 'latex' ? '当前文件还没有章节、图表或标签' : '当前文件还没有标题' }}
+        </div>
+      </div>
+    </div>
     <slot
       name="statusbar"
       :line="cursorLine"
@@ -1521,6 +1701,7 @@ onBeforeUnmount(() => {
       :selected-words="selectedWords"
       :cursors="cursorCount"
       :open-goto-line="() => openGotoLine()"
+      :open-symbols="() => openSymbolPicker()"
     />
   </div>
 </template>
@@ -1856,8 +2037,69 @@ onBeforeUnmount(() => {
   white-space: nowrap;
 }
 .latex-completion-detail {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
   color: var(--color-text-muted);
   font-size: 11px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
+.latex-completion-label { flex: 0 0 auto; max-width: 60%; }
+.symbol-picker {
+  position: absolute;
+  top: 10px;
+  left: 50%;
+  z-index: 31;
+  display: flex;
+  flex-direction: column;
+  width: min(520px, calc(100% - 24px));
+  max-height: min(60%, 460px);
+  border: 1px solid color-mix(in srgb, var(--color-border) 80%, transparent);
+  border-radius: 10px;
+  background: rgba(var(--color-bg-card-rgb), 0.97);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  box-shadow: 0 10px 32px rgba(15, 23, 42, 0.2), 0 1px 4px rgba(15, 23, 42, 0.1);
+  transform: translateX(-50%);
+}
+.symbol-picker-input {
+  margin: 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: 7px;
+  outline: none;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font: inherit;
+  font-size: 13px;
+}
+.symbol-picker-input:focus { border-color: var(--color-primary); }
+.symbol-picker-list { min-height: 0; overflow: auto; padding: 0 5px 5px; }
+.symbol-picker-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.symbol-picker-item.active { background: rgba(var(--color-primary-rgb), 0.12); }
+.symbol-kind {
+  flex: 0 0 34px;
+  color: var(--color-text-muted);
+  font-size: 11px;
+  text-align: center;
+}
+.symbol-kind.is-section { color: var(--color-primary); }
+.symbol-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.symbol-line { flex: 0 0 auto; color: var(--color-text-muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+.symbol-picker-empty { padding: 10px; color: var(--color-text-muted); font-size: 12px; text-align: center; }
 </style>

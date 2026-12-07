@@ -8,6 +8,7 @@ import { useThemeStore } from '@/stores/theme'
 import { useApi, useTemporaryPdfUrl } from '@/composables/useApi'
 import { requestJson } from '@/lib/api-request'
 import { useLiveFiles, type LiveFileClient } from '@/composables/useLiveFiles'
+import { useLatexProjectIndex } from '@/composables/useLatexProjectIndex'
 import { getOfflineWorkspaceTree, putOfflineWorkspaceTree } from '@/lib/offline-workspace-cache'
 import { normalizeFileReferencePath } from '@/lib/workspace-file-reference'
 import { scopeChatResource } from '@/lib/chat-scope'
@@ -41,6 +42,8 @@ import { forgetEditorDocuments } from '@/lib/editor-state-cache'
 import { findWorkspaceNode, mergeWorkspaceTree, replaceWorkspaceDirectoryChildren, workspaceParentPath, workspaceRefreshTarget } from '@/lib/workspace-tree'
 import { clampSplitRatio, parseStoredSplitRatio, splitRatioFromPointer, splitRatioFromSizes } from '@/lib/split-layout'
 import { PROSE_MAX_LINE_WIDTH_RANGE, stepProseMaxLineWidth } from '@/lib/prose-line-width'
+import { latexSourceWorkspacePath, type LatexSourceDiagnostic } from '@/lib/latex-source-path'
+import type { EditorDiagnosticSet } from '@/lib/editor-diagnostics'
 import { activeRailItem, parseSidebarWidths, sidebarWidthKey, SIDEBAR_WIDTHS_STORAGE_KEY, type RailItemId } from '@/lib/app-rail'
 import { chatContextFor, effectiveChatForm, type ChatContext, type ChatForm } from '@/lib/chat-form'
 import { animateLayout } from '@/lib/view-transition'
@@ -439,6 +442,8 @@ type LatexPanel = {
   engine: LatexEngine
   targetId?: string
   status: LatexBuildStatus
+  /** Located diagnostics of the shown build, in build-source coordinates. */
+  diagnostics?: { buildId: string; items: LatexSourceDiagnostic[] }
 }
 const latexPanels = ref<LatexPanel[]>([])
 const latexPanelInstances = new Map<string, InstanceType<typeof LatexBuildPanel>>()
@@ -459,7 +464,7 @@ const latexPdfToggleLabel = computed(() => {
   return latexBuildVisible.value ? '隐藏 PDF' : '显示 PDF'
 })
 const latexPdfToggleTitle = computed(() => {
-  if (!latexEntryPath.value) return '编译当前 LaTeX 文件'
+  if (!latexEntryPath.value) return '编译当前 LaTeX 文件 (Ctrl+Enter)'
   return latexBuildVisible.value ? '隐藏 PDF 预览' : '显示 PDF 预览'
 })
 const latexEntryDirectoryPath = computed(() => {
@@ -2102,6 +2107,7 @@ const openLatexBuild = async () => {
 // The build panel is loaded on demand, so on first use it is not mounted yet
 // when the build is requested; the build then starts as soon as it is.
 const startLatexBuildWhenReady = async () => {
+  void latexProjectIndex.refresh(0)
   await nextTick()
   const panel = latexBuildPanelRef.value
   latexBuildStartPending = !panel
@@ -2129,27 +2135,18 @@ const openLatexSourcePosition = async (position: LatexSourcePosition) => {
   const buildId = latexBuildId
   const engine = latexEngine.value
   if (!entryPath) return
-  const sourceFile = normalizeWorkspaceFilePath(position.file)
-    .split('/')
-    .filter((segment) => segment && segment !== '.')
-    .join('/')
-  if (!sourceFile || sourceFile.split('/').some((segment) => segment === '..')) {
-    filesError.value = 'SyncTeX 返回了无效的源文件路径'
-    return
-  }
-
-  const rootParts = entryPath.split('/').filter(Boolean)
-  rootParts.pop()
   // Project SyncTeX paths are relative to the Project root; global Files
   // SyncTeX paths are relative to the compiled entry directory.
-  const targetPath = isProjectWorkspace.value
-    ? sourceFile
-    : joinWorkspacePath(rootParts.join('/'), sourceFile)
+  const targetPath = latexSourceWorkspacePath(position.file, { project: isProjectWorkspace.value, entryPath })
+  if (!targetPath) {
+    filesError.value = '编译结果中的源文件路径无效'
+    return
+  }
   try {
     filesError.value = ''
     const node = await ensureWorkspaceNodeLoaded(targetPath)
     if (!node || node.type !== 'file') {
-      filesError.value = `SyncTeX 源文件不存在：${targetPath}`
+      filesError.value = `源文件不存在：${targetPath}`
       return
     }
     if (currentWorkspaceProjectId.value !== projectId || latexEntryPath.value !== entryPath) return
@@ -2164,7 +2161,7 @@ const openLatexSourcePosition = async (position: LatexSourcePosition) => {
     latexBuildVisible.value = true
     workspaceEditorRef.value?.setCursorPosition(position.line || 1, position.column || 1)
   } catch (err) {
-    filesError.value = (err as Error).message || '无法打开 SyncTeX 源文件'
+    filesError.value = (err as Error).message || '无法打开源文件'
   }
 }
 
@@ -2182,6 +2179,74 @@ const rebuildLatex = async () => {
 const cancelLatexBuild = () => {
   void latexBuildPanelRef.value?.cancelBuild()
 }
+
+// Ctrl/⌘+Enter: compile now, showing the PDF if it was hidden (Ctrl+S only saves).
+const recompileLatexFromShortcut = async () => {
+  if (!workspaceIsLatex.value || !workspaceCanCompileLatex.value || latexBuildBusy.value) return
+  if (!latexEntryPath.value) {
+    await animateLayout(openLatexBuild)
+    return
+  }
+  if (!latexBuildVisible.value) await animateLayout(() => { latexBuildVisible.value = true })
+  await rebuildLatex()
+}
+
+// ── Completion across the LaTeX document's files ──
+// Labels, citations and macros come from the folder of the document's main
+// file: the Project's configured default target when its entry folder contains
+// the open file (else another target that does), otherwise the compiled
+// entry's folder, otherwise the file's own folder.
+const latexTargetsProjectId = ref('')
+watch([projectWorkspaceId, workspaceIsLatex], ([projectId, isLatex]) => {
+  if (!projectId || !isLatex || latexTargetsProjectId.value === projectId) return
+  projectsStore.fetchLatexTargets(projectId)
+    .then(() => { if (projectWorkspaceId.value === projectId) latexTargetsProjectId.value = projectId })
+    .catch(() => {})
+}, { immediate: true })
+const parentFolder = (path: string) => path.split('/').filter(Boolean).slice(0, -1).join('/')
+const latexDocumentRoot = computed<string | null>(() => {
+  const path = selectedWorkspacePath.value
+  if (!workspaceIsLatex.value || !path) return null
+  const inFolder = (folder: string) => !folder || path.startsWith(`${folder}/`)
+  if (isProjectWorkspace.value && latexTargetsProjectId.value === projectWorkspaceId.value) {
+    const folders = projectsStore.latexTargets.map((target) => ({
+      folder: parentFolder(normalizeWorkspaceFilePath(target.entry)),
+      isDefault: target.id === projectsStore.defaultLatexTarget,
+    })).filter((item) => inFolder(item.folder))
+    const chosen = folders.find((item) => item.isDefault)
+      ?? folders.sort((a, b) => b.folder.length - a.folder.length)[0]
+    if (chosen) return chosen.folder
+  }
+  return parentFolder(latexEntryPath.value || path)
+})
+const latexProjectIndex = useLatexProjectIndex({
+  scope: computed(() => currentWorkspaceProjectId.value ?? 'global'),
+  root: latexDocumentRoot,
+  listFiles: async () => (await api.getFileIndex()).files || [],
+  readFile: async (path) => (await api.getFileContent(path)).content,
+})
+// Opening a file picks up recent edits elsewhere (e.g. a .bib) without
+// re-reading everything on every switch.
+watch(selectedWorkspacePath, () => { if (workspaceIsLatex.value) void latexProjectIndex.refresh(5_000) })
+const workspaceLatexSymbols = computed(() => (workspaceIsLatex.value
+  ? latexProjectIndex.symbolsExcept(selectedWorkspacePath.value)
+  : null))
+
+// The active build's errors and warnings that belong to the open file.
+const workspaceEditorDiagnostics = computed<EditorDiagnosticSet | null>(() => {
+  if (!workspaceIsLatex.value) return null
+  const panel = latexPanels.value.find((item) => item.key === activeLatexPanelKey.value)
+  const set = panel?.diagnostics
+  const path = selectedWorkspacePath.value
+  if (!panel || !set?.buildId || !path) return null
+  const project = isProjectWorkspace.value
+  return {
+    key: `${set.buildId}:${path}`,
+    items: set.items
+      .filter((item) => latexSourceWorkspacePath(item.file, { project, entryPath: panel.entryPath }) === path)
+      .map(({ line, severity, message }) => ({ line, severity, message })),
+  }
+})
 
 const locateLatexSource = () => {
   latexBuildPanelRef.value?.locateCurrentSource()
@@ -3775,6 +3840,15 @@ const handleWorkbenchShortcut = (event: KeyboardEvent) => {
     event.preventDefault()
     if (event.altKey) void toggleChatPanel()
     else void toggleSidebarPanel()
+    return true
+  }
+  if (key === 'enter' && !event.altKey && workspaceIsLatex.value && !hasPaper.value && sidebarMode.value === 'files') {
+    // The editor handles its own Ctrl+Enter; this covers the PDF preview and
+    // an unfocused page, never text fields such as the chat input.
+    const target = event.target as HTMLElement | null
+    if (target !== document.body && !target?.closest('.latex-build-panel')) return false
+    event.preventDefault()
+    void recompileLatexFromShortcut()
     return true
   }
   if (key === 'g' && !event.altKey) {
@@ -5745,7 +5819,7 @@ const showSearchPaperPopup = (paper: any) => {
                   type="button"
                   class="tab-tool-btn labeled"
                   :disabled="latexBuildBusy || !workspaceCanCompileLatex"
-                  title="重新编译当前 LaTeX 文件"
+                  title="重新编译当前 LaTeX 文件 (Ctrl+Enter)"
                   @click="rebuildLatex"
                 ><ToolIcon name="refresh" :size="13" :class="{ 'tab-tool-spin': latexBuildBusy }" /><span>{{ latexBuildBusy ? '编译中…' : '重新编译' }}</span></button>
                 <button
@@ -5864,6 +5938,7 @@ const showSearchPaperPopup = (paper: any) => {
               :pdf-max-auto-zoom="prefs.latexPdfMaxAutoZoom"
               @update:engine="value => { panel.engine = value; if (panel.key === activeLatexPanelKey) latexEngine = value }"
               @status="status => onLatexBuildStatus(panel, status)"
+              @diagnostics="value => { panel.diagnostics = value }"
               @open-source="position => { if (panel.key === activeLatexPanelKey) openLatexSourcePosition(position) }"
             />
           </LatexPreviewSurface>
@@ -6206,11 +6281,14 @@ const showSearchPaperPopup = (paper: any) => {
                 :collab-y-text="currentLiveClient?.ytext || null"
                 class="workspace-code-editor"
                 @update:model-value="workspaceContent = $event"
+                :diagnostics="workspaceEditorDiagnostics"
+                :latex-symbols="workspaceLatexSymbols"
                 @save="saveWorkspaceFile"
+                @run="recompileLatexFromShortcut"
                 @scroll="onMarkdownEditorScroll"
                 @cursor="onWorkspaceEditorCursor"
               >
-                <template #statusbar="{ line, column, selected, selectedWords, cursors, openGotoLine }">
+                <template #statusbar="{ line, column, selected, selectedWords, cursors, openGotoLine, openSymbols }">
                   <footer class="workspace-status-bar">
                     <span class="status-save" :class="`tone-${workspaceSaveState.tone}`" :title="workspaceSaveState.title">
                       <span class="status-save-dot" aria-hidden="true" />{{ workspaceSaveState.label }}
@@ -6218,6 +6296,13 @@ const showSearchPaperPopup = (paper: any) => {
                     <span>{{ workspaceDocStats.words }} 词</span>
                     <span>{{ workspaceDocStats.chars }} 字符</span>
                     <span class="status-spacer" />
+                    <button
+                      v-if="workspaceIsProse"
+                      type="button"
+                      class="status-outline"
+                      :title="workspaceIsMarkdown ? '跳转到标题 (Ctrl+Shift+O)' : '跳转到章节、图表或标签 (Ctrl+Shift+O)'"
+                      @click="openSymbols()"
+                    ><ToolIcon name="outline" :size="13" /><span>大纲</span><kbd>Ctrl+Shift+O</kbd></button>
                     <span v-if="cursors > 1" class="status-selection">{{ cursors }} 个光标</span>
                     <span v-if="selected" class="status-selection">已选 {{ selectedWords }} 词 · {{ selected }} 字符</span>
                     <button type="button" class="status-item" title="跳转到行 (Ctrl+G)" @click="openGotoLine()">行 {{ line }}，列 {{ column }}</button>
@@ -7680,6 +7765,7 @@ const showSearchPaperPopup = (paper: any) => {
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
   overflow: hidden;
+  container: status-bar / inline-size;
   transition: color 0.15s ease, background 0.15s ease;
 }
 .workspace-status-bar:hover {
@@ -7740,6 +7826,40 @@ const showSearchPaperPopup = (paper: any) => {
 }
 @media (prefers-reduced-motion: reduce) {
   .workspace-status-bar .status-save.tone-busy .status-save-dot { animation: none; }
+}
+/* Outline: an accent pill so the jump list is easy to find. */
+.workspace-status-bar .status-outline {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin: -3px 0;
+  padding: 2px 10px 2px 8px;
+  border: 1px solid rgba(var(--color-primary-rgb), 0.35);
+  border-radius: 999px;
+  background: rgba(var(--color-primary-rgb), 0.12);
+  color: var(--color-primary);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+.workspace-status-bar .status-outline kbd {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(var(--color-primary-rgb), 0.12);
+  font: inherit;
+  font-size: 10px;
+  font-weight: 500;
+  opacity: 0.8;
+}
+.workspace-status-bar .status-outline:hover {
+  border-color: var(--color-primary);
+  background: var(--color-primary);
+  color: #fff;
+}
+.workspace-status-bar .status-outline:hover kbd { background: rgba(255, 255, 255, 0.2); }
+@container status-bar (max-width: 620px) {
+  .workspace-status-bar .status-outline kbd { display: none; }
 }
 .workspace-status-bar .status-selection {
   padding: 1px 8px;

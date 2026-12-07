@@ -2,7 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { createLatexBuildApi } from '@/composables/useApi'
 import PdfViewer from '@/components/pdf/PdfViewer.vue'
-import type { LatexBuild, LatexDiagnostic, LatexEngine, LatexSyncTexRect } from '@yarc/shared'
+import type { LatexBuild, LatexDiagnostic, LatexEngine, LatexSyncTexRect, ProjectLatexBuild } from '@yarc/shared'
+import type { LatexSourceDiagnostic } from '@/lib/latex-source-path'
 
 const props = withDefaults(defineProps<{
   path: string
@@ -30,6 +31,7 @@ const props = withDefaults(defineProps<{
 const emit = defineEmits<{
   close: []
   openSource: [position: { file: string; line: number; column: number }]
+  diagnostics: [value: { buildId: string; items: LatexSourceDiagnostic[] }]
   status: [state: { active: boolean; loading: boolean; completed: boolean; synctexAvailable: boolean; buildId: string }]
   'update:engine': [engine: LatexEngine]
 }>()
@@ -297,6 +299,35 @@ const locateCurrentSource = () => {
   void syncToCurrentSource(current.id, requestSequence, true)
 }
 
+// Same coordinates as SyncTeX results: Project builds report paths relative to
+// the target's sourceRoot, the editor works with Project paths; Files builds
+// stay relative to the entry directory. Absolute paths are TeX's own files.
+const diagnosticSource = (diagnostic: LatexDiagnostic) => {
+  if (!diagnostic.file || diagnostic.line === undefined || diagnostic.file.startsWith('/')) return null
+  const file = diagnostic.file.replace(/^(?:\.\/)+/, '')
+  const root = (build.value as Partial<ProjectLatexBuild> | null)?.sourceRoot
+  return {
+    file: root && root !== '.' ? `${root}/${file}` : file,
+    line: diagnostic.line,
+    column: diagnostic.column || 1,
+  }
+}
+
+const openDiagnostic = (diagnostic: LatexDiagnostic) => {
+  const source = diagnosticSource(diagnostic)
+  if (source) emit('openSource', source)
+}
+
+watch(diagnostics, (items) => {
+  emit('diagnostics', {
+    buildId: build.value?.id || '',
+    items: items.flatMap((diagnostic) => {
+      const source = diagnosticSource(diagnostic)
+      return source ? [{ file: source.file, line: source.line, severity: diagnostic.severity, message: diagnostic.message }] : []
+    }),
+  })
+}, { immediate: true })
+
 const formatLocation = (diagnostic: LatexDiagnostic) => {
   if (!diagnostic.file && diagnostic.line === undefined) return ''
   return `${diagnostic.file || '源文件'}${diagnostic.line === undefined ? '' : `:${diagnostic.line}`}`
@@ -367,16 +398,20 @@ onBeforeUnmount(() => {
       <div v-if="syncError" class="latex-build-error">{{ syncError }}</div>
 
       <div v-if="diagnostics.length" class="latex-diagnostics" aria-label="LaTeX 诊断信息">
-        <div
+        <component
+          :is="diagnosticSource(diagnostic) ? 'button' : 'div'"
           v-for="(diagnostic, index) in diagnostics"
           :key="`${diagnostic.severity}-${diagnostic.file}-${diagnostic.line}-${index}`"
+          :type="diagnosticSource(diagnostic) ? 'button' : undefined"
           class="latex-diagnostic"
-          :class="`diagnostic-${diagnostic.severity}`"
+          :class="[`diagnostic-${diagnostic.severity}`, { jumpable: diagnosticSource(diagnostic) }]"
+          :title="diagnosticSource(diagnostic) ? '跳到源文件中的这一行' : undefined"
+          @click="openDiagnostic(diagnostic)"
         >
           <span class="latex-diagnostic-kind">{{ diagnostic.severity === 'error' ? '错误' : diagnostic.severity === 'warning' ? '警告' : '信息' }}</span>
           <span v-if="formatLocation(diagnostic)" class="latex-diagnostic-location">{{ formatLocation(diagnostic) }}</span>
           <span>{{ diagnostic.message }}</span>
-        </div>
+        </component>
       </div>
 
       <div v-if="log" class="latex-build-log">
@@ -514,6 +549,15 @@ onBeforeUnmount(() => {
   color: var(--color-text-secondary);
   font-size: 12px;
 }
+button.latex-diagnostic {
+  width: 100%;
+  border: none;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.latex-diagnostic.jumpable:hover .latex-diagnostic-location { text-decoration: underline; }
 .diagnostic-error { background: rgba(239, 68, 68, 0.08); }
 .diagnostic-warning { background: rgba(245, 158, 11, 0.08); }
 .latex-diagnostic-kind { flex: 0 0 auto; font-weight: 600; }

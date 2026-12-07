@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { parseSyncTexBackwardOutput, parseSyncTexForwardOutput } from './latex.service.js'
+import { diagnosticSourcePath, parseDiagnostics, parseSyncTexBackwardOutput, parseSyncTexForwardOutput } from './latex.service.js'
 
 test('parses SyncTeX forward output into PDF coordinates', () => {
   const result = parseSyncTexForwardOutput(
@@ -123,4 +123,27 @@ test('maps SyncTeX backward input paths to workspace-relative paths', () => {
   assert.equal(result.file, 'chapters/method.tex')
   assert.equal(result.line, 48)
   assert.equal(result.column, 2)
+})
+
+test('maps -file-line-error paths to source-root-relative files', () => {
+  assert.equal(diagnosticSourcePath('/workspace/main.tex'), 'main.tex')
+  assert.equal(diagnosticSourcePath('/workspace/./chapters/intro.tex'), 'chapters/intro.tex')
+  assert.equal(diagnosticSourcePath('./chapters/intro.tex'), 'chapters/intro.tex')
+  assert.equal(diagnosticSourcePath('chapters\\intro.tex'), 'chapters/intro.tex')
+  // Distribution files are not part of the source and stay absolute.
+  assert.equal(diagnosticSourcePath('/usr/local/texlive/2024/texmf-dist/tex/latex/base/article.cls'), '/usr/local/texlive/2024/texmf-dist/tex/latex/base/article.cls')
+})
+
+test('parses file-line-error diagnostics with source-relative files', () => {
+  const diagnostics = parseDiagnostics([
+    '/workspace/main.tex:12: Undefined control sequence.',
+    'l.12 \\foo',
+    './chapters/intro.tex:3: LaTeX Error: Environment itemz undefined.',
+    "LaTeX Warning: Reference `fig:a' on page 1 undefined on input line 20.",
+  ].join('\n'))
+  assert.deepEqual(diagnostics, [
+    { severity: 'error', file: 'main.tex', line: 12, message: 'Undefined control sequence.' },
+    { severity: 'error', file: 'chapters/intro.tex', line: 3, message: 'LaTeX Error: Environment itemz undefined.' },
+    { severity: 'warning', message: "Reference `fig:a' on page 1 undefined on input line 20." },
+  ])
 })

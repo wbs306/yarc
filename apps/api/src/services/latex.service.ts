@@ -104,7 +104,20 @@ const parseNumber = (value: string | undefined) => {
   return Number.isFinite(parsed) ? parsed : undefined
 }
 
-const parseDiagnostics = (log: string): LatexDiagnostic[] => {
+/**
+ * File named by a `-file-line-error` message, relative to the source root.
+ * latexmk runs in /workspace with the entry as /workspace/<entry>, so the entry
+ * is reported absolute and \input files as ./<path>. Other absolute paths are
+ * TeX distribution files (classes, packages) and stay absolute.
+ */
+export const diagnosticSourcePath = (value: string) => {
+  const path = value.trim().replace(/\\/g, '/')
+  if (path.startsWith('/workspace/')) return path.slice('/workspace/'.length).replace(/^(?:\.\/)+/, '')
+  if (path.startsWith('/')) return path
+  return path.replace(/^(?:\.\/)+/, '')
+}
+
+export const parseDiagnostics = (log: string): LatexDiagnostic[] => {
   const diagnostics: LatexDiagnostic[] = []
   const seen = new Set<string>()
   let pendingError = ''
@@ -130,7 +143,7 @@ const parseDiagnostics = (log: string): LatexDiagnostic[] => {
       const [, file, lineNumber, message] = location
       const cleanMessage = message.trim() || pendingError || 'LaTeX error'
       const severity: LatexDiagnostic['severity'] = /warning/i.test(cleanMessage) ? 'warning' : 'error'
-      add({ severity, file: normalizedPath(file), line: Number(lineNumber), message: cleanMessage })
+      add({ severity, file: diagnosticSourcePath(file), line: Number(lineNumber), message: cleanMessage })
       pendingError = ''
       continue
     }
