@@ -2720,6 +2720,17 @@ onBeforeUnmount(() => {
               <input type="range" :value="theme.maskBlur" min="0" max="40" class="range" @input="theme.setMaskBlur(Number(($event.target as HTMLInputElement).value))" />
             </div>
           </div>
+          <div class="setting-row">
+            <div class="row-info">
+              <div class="row-label">PDF 纸张不透明度</div>
+              <div class="row-desc">
+                {{ theme.pdfPaperOpacity }}%{{ theme.pdfPaperOpacity >= 100 ? '：白纸' : '：纸面透出背景图，文字和彩色图保持不透明' }}。仅在设置背景图时生效，深色模式下建议保持较高
+              </div>
+            </div>
+            <div class="row-control" style="flex: 1; max-width: 200px;">
+              <input type="range" :value="theme.pdfPaperOpacity" min="0" max="100" class="range" aria-label="PDF 纸张不透明度" @input="theme.setPdfPaperOpacity(Number(($event.target as HTMLInputElement).value))" />
+            </div>
+          </div>
         </div>
       </div>
     </section>

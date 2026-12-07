@@ -210,6 +210,18 @@ body[data-app-background="on"] .chat-messages {
   background: transparent !important;
 }
 
+/* PDF readers (library + LaTeX preview): the area around and between pages
+   shows the frosted background like the editor does; the pages stay opaque
+   paper (.pdf-page) so the text keeps its contrast. */
+body[data-app-background="on"] .workspace-latex-preview-pane,
+body[data-app-background="on"] .latex-build-panel,
+body[data-app-background="on"] .latex-pdf-preview,
+body[data-app-background="on"] .pdf-content,
+body[data-app-background="on"] .pdf-viewport,
+body[data-app-background="on"] .pdf-preview-strip {
+  background: transparent !important;
+}
+
 /* Content cards: heavier still, so text stays legible (never see-through) */
 body[data-app-background="on"] .paper-row,
 body[data-app-background="on"] .library-search,

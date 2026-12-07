@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onMounted, onBeforeUnmount, useId } from 'vue'
 import type { Paper } from '@/stores/paper'
 import type { LatexSyncTexRect } from '@yarc/shared'
 import { useChatStore } from '@/stores/chat'
 import { useNoteStore, type Note } from '@/stores/note'
+import { useThemeStore } from '@/stores/theme'
 import { usePdfUrl } from '@/composables/useApi'
 import { getOfflinePdf, putOfflinePdf } from '@/lib/offline-workspace-cache'
 import { copyToClipboard } from '@/lib/clipboard'
@@ -59,6 +60,18 @@ const emit = defineEmits<{
 
 const chatStore = useChatStore()
 const noteStore = useNoteStore()
+const theme = useThemeStore()
+
+// Translucent paper over a background image. The SVG filter keeps each pixel's
+// colour and lowers its alpha by how close it is to white (min of R, G, B), so
+// the paper lets the background through while text and saturated figures stay
+// solid. It runs on one wrapper around the page preview + tiles; filtering them
+// separately would stack alpha where tiles cover the preview.
+const paperFilterId = `pdf-paper-${useId()}`
+const paperClearness = computed(() =>
+  theme.backgroundImage && theme.pdfPaperOpacity < 100 ? 1 - theme.pdfPaperOpacity / 100 : 0)
+const paperAlphaMatrix = computed(() =>
+  `0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  ${(-paperClearness.value).toFixed(3)} 0 0 1 0`)
 
 const activeDocId = ref('')
 const currentPage = ref(1)
@@ -1592,9 +1605,22 @@ defineExpose({ scrollToNote, goToPage, goToPosition })
 </script>
 
 <template>
-  <div ref="viewerRootRef" class="pdf-viewer" :class="{ 'selection-mode': selectionMode }"
+  <div ref="viewerRootRef" class="pdf-viewer" :class="{ 'selection-mode': selectionMode, 'paper-translucent': paperClearness > 0 }"
+    :style="paperClearness > 0 ? { '--pdf-paper-filter': `url(#${paperFilterId})` } : undefined"
     @pointerdown.capture="cancelPendingNavigation" @wheel.capture="cancelPendingNavigation" @keydown.capture="cancelPendingNavigation"
   >
+    <svg v-if="paperClearness > 0" class="pdf-paper-filter-defs" aria-hidden="true" focusable="false">
+      <filter :id="paperFilterId" color-interpolation-filters="sRGB" x="0" y="0" width="1" height="1">
+        <!-- Channel rotations, then two darken blends: min(R, G, B) in every channel. -->
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 1 0 0 0  0 0 1 0 0  1 0 0 0 0  0 0 0 1 0" result="gbr" />
+        <feColorMatrix in="SourceGraphic" type="matrix" values="0 0 1 0 0  1 0 0 0 0  0 1 0 0 0  0 0 0 1 0" result="brg" />
+        <feBlend in="SourceGraphic" in2="gbr" mode="darken" result="min2" />
+        <feBlend in="min2" in2="brg" mode="darken" result="min3" />
+        <!-- alpha = A − clearness · min(R, G, B): white paper fades, ink stays. -->
+        <feColorMatrix in="min3" type="matrix" :values="paperAlphaMatrix" result="paper" />
+        <feComposite in="SourceGraphic" in2="paper" operator="in" />
+      </filter>
+    </svg>
     <div class="pdf-toolbar" :class="{ hidden: toolbarHidden }">
       <div class="pdf-toolbar-left">
         <button v-if="showBackButton" class="tb-btn back-btn" @click="$emit('back')" title="返回文献列表">
@@ -1742,8 +1768,10 @@ defineExpose({ scrollToNote, goToPage, goToPosition })
                               @click="clearActiveHighlight"
                               @contextmenu.prevent
                             >
-                              <PdfPagePreview :document-id="activeDocumentId" :page-index="page.pageIndex" :load="loadPagePreview" />
-                              <TilingLayer :documentId="activeDocumentId" :page-index="page.pageIndex" class="pdf-layer" />
+                              <div class="pdf-page-paper">
+                                <PdfPagePreview :document-id="activeDocumentId" :page-index="page.pageIndex" :load="loadPagePreview" />
+                                <TilingLayer :documentId="activeDocumentId" :page-index="page.pageIndex" class="pdf-layer" />
+                              </div>
                               <SearchLayer :documentId="activeDocumentId" :page-index="page.pageIndex" />
                               <MarqueeZoom :documentId="activeDocumentId" :page-index="page.pageIndex" />
 
@@ -2013,6 +2041,11 @@ defineExpose({ scrollToNote, goToPage, goToPosition })
   overflow: hidden;
 }
 .pdf-layer { pointer-events: none; }
+/* Rendered page images (preview + tiles); positioned like the pointer layer. */
+.pdf-page-paper { position: absolute; inset: 0; pointer-events: none; }
+.pdf-paper-filter-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+.paper-translucent .pdf-page { background: transparent; }
+.paper-translucent .pdf-page-paper { filter: var(--pdf-paper-filter); }
 .pdf-pointer-layer { -webkit-touch-callout: none; user-select: none; }
 .source-position-highlight {
   position: absolute;

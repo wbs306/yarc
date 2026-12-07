@@ -33,6 +33,8 @@ export interface ThemeSettings {
   maskOpacity: number
   /** Mask blur in px, applied to the background image itself so the control is visible. */
   maskBlur: number
+  /** PDF paper opacity 0–100 (%) while a background image is set; 100 = plain white paper. */
+  pdfPaperOpacity: number
   backgroundRotation: string[]
   backgroundInterval: number
   backgroundRotationMode: BackgroundRotationMode
@@ -60,6 +62,7 @@ const DEFAULT_THEME: ThemeSettings = {
   maskColor: '',
   maskOpacity: 70,
   maskBlur: 12,
+  pdfPaperOpacity: 100,
   backgroundRotation: [],
   backgroundInterval: 60,
   backgroundRotationMode: 'sequential',
@@ -126,6 +129,7 @@ export const useThemeStore = defineStore('theme', () => {
   const maskColor = ref(DEFAULT_THEME.maskColor)
   const maskOpacity = ref(DEFAULT_THEME.maskOpacity)
   const maskBlur = ref(DEFAULT_THEME.maskBlur)
+  const pdfPaperOpacity = ref(DEFAULT_THEME.pdfPaperOpacity)
   const backgroundRotation = ref<string[]>(DEFAULT_THEME.backgroundRotation)
   const backgroundInterval = ref(DEFAULT_THEME.backgroundInterval)
   const backgroundRotationMode = ref<BackgroundRotationMode>(DEFAULT_THEME.backgroundRotationMode)
@@ -150,6 +154,7 @@ export const useThemeStore = defineStore('theme', () => {
     maskColor: maskColor.value,
     maskOpacity: maskOpacity.value,
     maskBlur: maskBlur.value,
+    pdfPaperOpacity: pdfPaperOpacity.value,
     backgroundRotation: backgroundRotation.value,
     backgroundInterval: backgroundInterval.value,
     backgroundRotationMode: backgroundRotationMode.value,
@@ -163,6 +168,7 @@ export const useThemeStore = defineStore('theme', () => {
     if (typeof theme.maskColor === 'string') maskColor.value = theme.maskColor
     if (typeof theme.maskOpacity === 'number') maskOpacity.value = clamp(theme.maskOpacity, 0, 100)
     if (typeof theme.maskBlur === 'number') maskBlur.value = clamp(theme.maskBlur, 0, 40)
+    if (typeof theme.pdfPaperOpacity === 'number') pdfPaperOpacity.value = clamp(Math.round(theme.pdfPaperOpacity), 0, 100)
     if (Array.isArray(theme.backgroundRotation)) backgroundRotation.value = theme.backgroundRotation
     if (typeof theme.backgroundInterval === 'number') backgroundInterval.value = Math.max(10, theme.backgroundInterval)
     if (theme.backgroundRotationMode === 'sequential' || theme.backgroundRotationMode === 'random') {
@@ -377,6 +383,11 @@ export const useThemeStore = defineStore('theme', () => {
     commit()
   }
 
+  const setPdfPaperOpacity = (value: number) => {
+    pdfPaperOpacity.value = clamp(Math.round(value), 0, 100)
+    commit()
+  }
+
   const setBackgroundRotation = (images: string[]) => {
     backgroundRotation.value = images
     commit()
@@ -443,6 +454,7 @@ export const useThemeStore = defineStore('theme', () => {
     maskColor,
     maskOpacity,
     maskBlur,
+    pdfPaperOpacity,
     backgroundRotation,
     backgroundInterval,
     backgroundRotationMode,
@@ -459,6 +471,7 @@ export const useThemeStore = defineStore('theme', () => {
     setMaskColor,
     setMaskOpacity,
     setMaskBlur,
+    setPdfPaperOpacity,
     setBackgroundRotation,
     setBackgroundInterval,
     setBackgroundRotationMode,
