@@ -40,6 +40,7 @@ import { confirm, confirmChoice } from '@/composables/useConfirm'
 import { forgetEditorDocuments } from '@/lib/editor-state-cache'
 import { findWorkspaceNode, mergeWorkspaceTree, replaceWorkspaceDirectoryChildren, workspaceParentPath, workspaceRefreshTarget } from '@/lib/workspace-tree'
 import { clampSplitRatio, parseStoredSplitRatio, splitRatioFromPointer, splitRatioFromSizes } from '@/lib/split-layout'
+import { PROSE_MAX_LINE_WIDTH_RANGE, stepProseMaxLineWidth } from '@/lib/prose-line-width'
 import { activeRailItem, parseSidebarWidths, sidebarWidthKey, SIDEBAR_WIDTHS_STORAGE_KEY, type RailItemId } from '@/lib/app-rail'
 import { chatContextFor, effectiveChatForm, type ChatContext, type ChatForm } from '@/lib/chat-form'
 import { animateLayout } from '@/lib/view-transition'
@@ -494,6 +495,9 @@ const workspaceIsMarkdown = computed(() => workspaceLanguage.value === 'markdown
 const workspaceIsProse = computed(() => workspaceIsMarkdown.value || workspaceIsLatex.value || workspaceLanguage.value === 'latex')
 const workspaceEditorFontSize = computed(() => workspaceIsProse.value ? theme.editor.proseFontSize : theme.editor.fontSize)
 const workspaceEditorMaxLineWidth = computed(() => workspaceIsProse.value ? theme.editor.proseMaxLineWidth : 0)
+const stepProseLineWidth = (direction: 1 | -1) => {
+  theme.setEditorSetting('proseMaxLineWidth', stepProseMaxLineWidth(theme.editor.proseMaxLineWidth, direction))
+}
 const markdownViewMode = ref<MarkdownViewMode>('edit')
 const markdownPreviewRef = ref<HTMLElement | null>(null)
 const workspaceEditorRef = ref<InstanceType<typeof CodeEditor> | null>(null)
@@ -5690,6 +5694,29 @@ const showSearchPaperPopup = (paper: any) => {
                     :disabled="latexView !== 'split' || latexSplitRatio === null"
                     @click="latexLayoutMenuOpen = false; animateLayout(resetLatexSplitRatio)"
                   ><span>按行宽自动分配宽度</span><small>{{ latexSplitRatio === null ? '当前已是自动' : '也可双击分隔条' }}</small></button>
+                  <div
+                    class="tab-tool-stepper"
+                    role="group"
+                    aria-label="正文最大行宽"
+                    :title="theme.editor.lineWrap ? '每行最多字符数；超过上限再加即不限（按编辑区宽度折行）。设置 → 编辑器可精细调整' : '需在设置中开启自动换行'"
+                  >
+                    <span>正文行宽</span>
+                    <button
+                      type="button"
+                      class="tab-tool-step"
+                      aria-label="缩短正文行宽"
+                      :disabled="!theme.editor.lineWrap || theme.editor.proseMaxLineWidth === PROSE_MAX_LINE_WIDTH_RANGE.min"
+                      @click="stepProseLineWidth(-1)"
+                    >−</button>
+                    <output>{{ theme.editor.proseMaxLineWidth ? `${theme.editor.proseMaxLineWidth} 字符` : '不限' }}</output>
+                    <button
+                      type="button"
+                      class="tab-tool-step"
+                      aria-label="加宽正文行宽"
+                      :disabled="!theme.editor.lineWrap || !theme.editor.proseMaxLineWidth"
+                      @click="stepProseLineWidth(1)"
+                    >+</button>
+                  </div>
                   <div class="tab-tool-sep" />
                   <button
                     type="button"
@@ -6945,6 +6972,38 @@ const showSearchPaperPopup = (paper: any) => {
 .tab-tool-option.active { background: var(--color-primary-soft); color: var(--color-primary); font-weight: 600; }
 .tab-tool-option:disabled { opacity: 0.45; cursor: not-allowed; }
 .tab-tool-sep { height: 1px; margin: 4px 6px; background: var(--color-border); }
+.tab-tool-stepper {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px 3px 9px;
+  color: var(--color-text);
+  font-size: 12.5px;
+}
+.tab-tool-stepper > span { flex: 1; }
+.tab-tool-stepper output {
+  min-width: 52px;
+  color: var(--color-text-muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.tab-tool-step {
+  width: 24px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--color-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--color-text-secondary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.tab-tool-step:hover:not(:disabled) { background: var(--color-bg-muted); color: var(--color-text); }
+.tab-tool-step:disabled { opacity: 0.4; cursor: not-allowed; }
 /* Menus grow out of their button. */
 .tab-tool-popover,
 .chat-form-popover { transform-origin: top right; }

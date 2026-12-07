@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount } from 'vue'
-import { useThemeStore, PROSE_MAX_LINE_WIDTH_RANGE, type ThemeMode } from '@/stores/theme'
+import { useThemeStore, type ThemeMode } from '@/stores/theme'
+import { DEFAULT_PROSE_MAX_LINE_WIDTH, PROSE_MAX_LINE_WIDTH_RANGE } from '@/lib/prose-line-width'
 import { usePrefsStore, DEFAULT_LATEX_PDF_MAX_AUTO_ZOOM, LATEX_PDF_MAX_AUTO_ZOOM_OPTIONS } from '@/stores/prefs'
 import { DEFAULT_CHAT_FORMS } from '@/lib/chat-form'
 import { animateLayout } from '@/lib/view-transition'
@@ -1737,9 +1738,10 @@ onBeforeUnmount(() => {
             <div class="row-info">
               <div class="row-label">正文最大行宽</div>
               <div class="row-desc">
-                <template v-if="theme.editor.proseMaxLineWidth">每行最多 {{ theme.editor.proseMaxLineWidth }} 个字符后折行；编辑区更宽时文字居中，LaTeX 分栏按此宽度自动分配编辑器与 PDF</template>
+                <template v-if="theme.editor.proseMaxLineWidth">每行最多 {{ theme.editor.proseMaxLineWidth }} 个字符后折行（默认 {{ DEFAULT_PROSE_MAX_LINE_WIDTH }}）；编辑区更宽时文字居中，LaTeX 分栏按此宽度自动分配编辑器与 PDF</template>
                 <template v-else>不限制：按编辑区宽度折行</template>
                 <template v-if="!theme.editor.lineWrap">（需开启自动换行）</template>
+                <template v-else>。编辑 LaTeX 时也可在「布局」菜单中快速调整</template>
               </div>
             </div>
             <div class="row-control row-control-inline">
@@ -1754,7 +1756,7 @@ onBeforeUnmount(() => {
                 aria-label="正文最大行宽（字符）"
                 @input="theme.setEditorSetting('proseMaxLineWidth', Number(($event.target as HTMLInputElement).value))"
               />
-              <div class="toggle-track" :class="{ on: theme.editor.proseMaxLineWidth > 0 }" role="switch" :aria-checked="theme.editor.proseMaxLineWidth > 0" aria-label="限制正文行宽" @click="theme.setEditorSetting('proseMaxLineWidth', theme.editor.proseMaxLineWidth ? 0 : 88)"><div class="toggle-thumb" /></div>
+              <div class="toggle-track" :class="{ on: theme.editor.proseMaxLineWidth > 0 }" role="switch" :aria-checked="theme.editor.proseMaxLineWidth > 0" aria-label="限制正文行宽" @click="theme.setEditorSetting('proseMaxLineWidth', theme.editor.proseMaxLineWidth ? 0 : DEFAULT_PROSE_MAX_LINE_WIDTH)"><div class="toggle-thumb" /></div>
             </div>
           </div>
           <div class="setting-row">

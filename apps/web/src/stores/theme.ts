@@ -2,6 +2,7 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { useApi } from '@/composables/useApi'
 import { normalizeEditorTheme, type EditorThemeId } from '@/lib/editor-theme-options'
+import { DEFAULT_PROSE_MAX_LINE_WIDTH, EDITOR_SETTINGS_VERSION, normalizeProseMaxLineWidth } from '@/lib/prose-line-width'
 
 export type ThemeMode = 'light' | 'dark' | 'auto'
 export type BackgroundRotationMode = 'sequential' | 'random'
@@ -18,6 +19,8 @@ export interface EditorSettings {
   tabSize: number
   lineWrap: boolean
   lineNumbers: boolean
+  /** Stored-settings version, for migrating old defaults (see prose-line-width.ts). */
+  version: number
 }
 
 export interface ThemeSettings {
@@ -38,17 +41,16 @@ export interface ThemeSettings {
 
 const STORAGE_KEY = 'yarc-theme'
 
-export const PROSE_MAX_LINE_WIDTH_RANGE = { min: 60, max: 140 } as const
-
 const DEFAULT_EDITOR: EditorSettings = {
   theme: 'default',
   fontSize: 13,
   markdownFontSize: 14,
   proseFontSize: 15,
-  proseMaxLineWidth: 88,
+  proseMaxLineWidth: DEFAULT_PROSE_MAX_LINE_WIDTH,
   tabSize: 2,
   lineWrap: true,
   lineNumbers: true,
+  version: EDITOR_SETTINGS_VERSION,
 }
 
 const DEFAULT_THEME: ThemeSettings = {
@@ -74,13 +76,6 @@ const BACKGROUND_PRESETS: Record<string, string> = {
 export { BACKGROUND_PRESETS }
 
 const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value))
-
-/** 0 disables the limit; anything else is clamped to the supported range. */
-export const normalizeProseMaxLineWidth = (value: unknown) => {
-  if (typeof value !== 'number' || !Number.isFinite(value)) return DEFAULT_EDITOR.proseMaxLineWidth
-  if (value <= 0) return 0
-  return clamp(Math.round(value), PROSE_MAX_LINE_WIDTH_RANGE.min, PROSE_MAX_LINE_WIDTH_RANGE.max)
-}
 
 const normalizeHex = (color: string) => {
   const value = color.trim()
@@ -185,10 +180,11 @@ export const useThemeStore = defineStore('theme', () => {
         proseFontSize: typeof e.proseFontSize === 'number'
           ? clamp(e.proseFontSize, 10, 24)
           : Math.max(DEFAULT_EDITOR.proseFontSize, fontSize),
-        proseMaxLineWidth: normalizeProseMaxLineWidth(e.proseMaxLineWidth),
+        proseMaxLineWidth: normalizeProseMaxLineWidth(e.proseMaxLineWidth, e.version),
         tabSize: typeof e.tabSize === 'number' ? clamp(e.tabSize, 2, 8) : DEFAULT_EDITOR.tabSize,
         lineWrap: typeof e.lineWrap === 'boolean' ? e.lineWrap : DEFAULT_EDITOR.lineWrap,
         lineNumbers: typeof e.lineNumbers === 'boolean' ? e.lineNumbers : DEFAULT_EDITOR.lineNumbers,
+        version: EDITOR_SETTINGS_VERSION,
       }
     }
   }
