@@ -1,7 +1,8 @@
 import { Hono } from 'hono'
 import { prisma } from '@yarc/db'
 import { conversationService, getConversationModelSettings, parseConversationModelSettings } from '../services/conversation.service.js'
-import { piConversationService } from '../services/pi-conversation.service.js'
+import { ConversationEntryError, piConversationService } from '../services/pi-conversation.service.js'
+import { CONVERSATION_SESSION_KEY } from '../services/pi-session-store.js'
 import { piService } from '../services/pi.service.js'
 import { streamBuffer } from '../lib/stream-buffer-singleton.js'
 import { streamingRegistry } from '../lib/streaming-registry.js'
@@ -49,7 +50,7 @@ conversations.put('/:id/model-settings', async (c) => {
 
 conversations.delete('/:id', async (c) => {
   const id = c.req.param('id')
-  const conv = await prisma.conversation.findUnique({ where: { id }, select: { metadata: true } })
+  const conv = await prisma.conversation.findUnique({ where: { id }, select: { piSessionFile: true } })
   const activeStream = streamingRegistry.get(id)
   if (activeStream) chatStreamControl.cancel(activeStream.messageId)
   agentInteractionRegistry.cancelByConversation(id, 'conversation_deleted')
@@ -61,28 +62,49 @@ conversations.delete('/:id', async (c) => {
     if (streamingRegistry.get(id)) throw new AppError('CONVERSATION_BUSY', 'Conversation is still processing a stream', 409)
   }
   await conversationService.delete(id)
-  await piService.deleteSessionFiles(conv?.metadata as Record<string, unknown>).catch(() => {})
+  // Removes sessions/<id>/: the single session file (every branch) and the
+  // pi-subagents child sessions stored next to it.
+  await piService.deleteConversationSessions(id, conv?.piSessionFile).catch((err) => {
+    console.warn(`[Conversations] Failed to delete Pi session files of ${id}:`, (err as Error).message)
+  })
   return c.json({ message: 'Deleted' })
 })
 
-conversations.get('/:id/branches', async (c) => {
+/** Active-path history of the conversation's single Pi session. */
+conversations.get('/:id/messages', async (c) => {
   const id = c.req.param('id')
-  const branches = await piConversationService.listBranches(id)
-  return c.json({ branches })
+  await conversationService.getById(id)
+  const view = await piConversationService.getView(id)
+  return c.json(view)
+})
+
+/**
+ * Select a path inside the conversation tree (e.g. a sibling variant of a
+ * user turn). The selection continues from the newest entry below it.
+ */
+conversations.put('/:id/selection', async (c) => {
+  const id = c.req.param('id')
+  const body = await c.req.json().catch(() => ({}))
+  const entryId = typeof body.entryId === 'string' ? body.entryId.trim() : ''
+  if (!entryId) throw new AppError('INVALID_REQUEST', 'entryId is required', 400)
+  await conversationService.getById(id)
+  if (streamingRegistry.has(id) || piService.isConversationRuntimeBusy(id)) {
+    throw new AppError('CONVERSATION_BUSY', '对话正在生成，暂不能切换分支', 409)
+  }
+  try {
+    const { tipId } = await piConversationService.selectEntry(id, entryId)
+    piService.followConversationSelection(id, tipId)
+  } catch (err) {
+    if (err instanceof ConversationEntryError) throw new AppError('NOT_FOUND', err.message, 404)
+    throw err
+  }
+  return c.json(await piConversationService.getView(id))
 })
 
 conversations.get('/:id/context-usage', async (c) => {
   const id = c.req.param('id')
-  const branchId = c.req.query('branchId') || 'main'
-  const contextUsage = await piService.getConversationContextUsage(id, branchId)
+  const contextUsage = await piService.getConversationContextUsage(id)
   return c.json({ contextUsage })
-})
-
-conversations.post('/:id/switch-branch/:branchId', async (c) => {
-  const convId = c.req.param('id')
-  const branchId = c.req.param('branchId')
-  const messages = await piConversationService.switchBranch(convId, branchId)
-  return c.json({ messages })
 })
 
 conversations.put('/:id/title', async (c) => {
@@ -101,15 +123,13 @@ conversations.post('/:id/btw', async (c) => {
   const conv = await prisma.conversation.findUnique({ where: { id }, select: { model: true } })
   if (!conv) throw new AppError('NOT_FOUND', 'Conversation not found', 404)
 
-  const branchId = typeof body.branchId === 'string' ? body.branchId : null
-  const run = btwRunRegistry.create(id, branchId, question)
+  const run = btwRunRegistry.create(id, CONVERSATION_SESSION_KEY, question)
   sseHub.emit({ type: 'btw_start', runId: run.id, conversationId: id, question, at: run.createdAt })
 
   ;(async () => {
     try {
       const result = await piService.answerSideQuestion({
         conversationId: id,
-        branchId: branchId || undefined,
         model: typeof body.model === 'string' ? body.model : conv.model || undefined,
         reasoningEffort: typeof body.reasoningEffort === 'string' ? body.reasoningEffort : undefined,
         thinkingEnabled: typeof body.thinkingEnabled === 'boolean'
@@ -190,7 +210,7 @@ conversations.get('/:id/streaming-message', async (c) => {
     // Capture the replay before reading the Session: every commit in this
     // snapshot is already on disk, even if the producer continues meanwhile.
     const events = streamBuffer.getEvents(activeStream.messageId)
-    const replayState = await piConversationService.getStreamReplayState(id, message.branchId || 'main', events)
+    const replayState = await piConversationService.getStreamReplayState(id, events)
     return c.json({
       message,
       userMessage: bufferedStream.userMessage || null,

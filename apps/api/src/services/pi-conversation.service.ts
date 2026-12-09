@@ -1,27 +1,35 @@
 /**
- * PiConversationService - Pi JSONL 作为唯一数据源的对话服务
- * 
- * 替代 conversationService 的消息读取功能，
- * 从 Pi SessionManager 的 JSONL 文件读取消息。
+ * PiConversationService - display projection of a conversation's Pi session.
+ *
+ * A conversation owns one Pi session JSONL (see PiSessionStore). Edits,
+ * failed-turn retries and tree navigation are sibling branches inside that
+ * file; this service projects the active path into display messages and
+ * exposes the sibling user turns at each position as "variants".
  */
 
-import { prisma } from '@yarc/db'
 import type { ChatEvent, ChatStreamReplayState } from '@yarc/shared'
-import { writeFile } from 'node:fs/promises'
 import {
   type SessionEntry,
   type SessionMessageEntry,
   type CompactionEntry,
   type BranchSummaryEntry,
-  SessionManager,
+  type SessionManager,
 } from '@earendil-works/pi-coding-agent'
-import { getAllPiSessionMetadata } from '../lib/pi-metadata.js'
-import { getSessionBranch } from '../lib/pi-session-leaf.js'
+import { piSessionStore, resolveSessionTip } from './pi-session-store.js'
 
 // Types from pi-ai (re-defined locally to avoid import issues)
 type StopReason = 'stop' | 'length' | 'toolUse' | 'error' | 'aborted' | 'pending'
 
 // ── Types ────────────────────────────────────────────────────────────────────
+
+/** Sibling user turns at one position of the conversation tree. */
+export interface MessageVariants {
+  /** Position of the displayed turn in `entryIds` (0-based). */
+  index: number
+  total: number
+  /** Sibling user entry IDs in chronological order. */
+  entryIds: string[]
+}
 
 export interface ConversationMessage {
   id: string
@@ -54,7 +62,7 @@ export interface ConversationMessage {
     injected?: Array<{ type: 'paper' | 'file' | 'category' | 'search' | 'other'; label: string; detail?: string }>
     raw?: string
   }
-  forkFromMessageId?: string
+  variants?: MessageVariants
   // Pi 独有元数据
   model?: string
   provider?: string
@@ -85,110 +93,177 @@ export interface ConversationMessage {
   timestamp: string
 }
 
-export interface BranchInfo {
-  id: string
-  branchName: string
-  parentBranchId: string | null
-  forkMessageId: string | null
-  sessionFile?: string
-  leafEntryId?: string
-  thinkingLevel?: string | null
+export interface ConversationView {
+  messages: ConversationMessage[]
+  /** Thinking level recorded on the active path, if any. */
+  thinkingLevel: string | null
+}
+
+export class ConversationEntryError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'ConversationEntryError'
+  }
+}
+
+// ── Tree helpers ─────────────────────────────────────────────────────────────
+
+const ROOT_KEY = '\u0000root'
+
+const isUserMessage = (entry: SessionEntry | undefined): entry is SessionMessageEntry =>
+  entry?.type === 'message' && (entry as SessionMessageEntry).message.role === 'user'
+
+/**
+ * Entries that define a conversational position. Setup and bookkeeping
+ * entries (model/thinking changes, labels, custom state, tool results, context
+ * edits) are skipped, so an edited turn preceded by a new model_change still
+ * counts as a sibling of the original turn. Summaries are positions of their
+ * own: a turn written after a context summary is not a variant of the
+ * abandoned path's turn.
+ */
+const isPositionEntry = (entry: SessionEntry) => {
+  if (entry.type === 'compaction' || entry.type === 'branch_summary') return true
+  if (entry.type !== 'message') return false
+  const role = (entry as SessionMessageEntry).message.role
+  return role === 'user' || role === 'assistant'
+}
+
+const variantIndexCache = new WeakMap<SessionManager, { groupOf: Map<string, string>; groups: Map<string, string[]> }>()
+
+/** Group every user entry by its nearest position ancestor. */
+export const buildVariantIndex = (manager: SessionManager) => {
+  const cached = variantIndexCache.get(manager)
+  if (cached) return cached
+  // Memo: non-position entry id -> its nearest position ancestor (or ROOT_KEY).
+  const positionParent = new Map<string, string>()
+  const resolvePositionParent = (entry: SessionEntry): string => {
+    const chain: string[] = []
+    let parentId = entry.parentId
+    let result = ROOT_KEY
+    while (parentId) {
+      const parent = manager.getEntry(parentId)
+      if (!parent) break
+      if (isPositionEntry(parent)) { result = parent.id; break }
+      const known = positionParent.get(parent.id)
+      if (known !== undefined) { result = known; break }
+      chain.push(parent.id)
+      parentId = parent.parentId
+    }
+    for (const id of chain) positionParent.set(id, result)
+    return result
+  }
+
+  const groupOf = new Map<string, string>()
+  const groups = new Map<string, string[]>()
+  for (const entry of manager.getEntries()) {
+    if (!isUserMessage(entry)) continue
+    const key = resolvePositionParent(entry)
+    groupOf.set(entry.id, key)
+    const group = groups.get(key)
+    if (group) group.push(entry.id)
+    else groups.set(key, [entry.id])
+  }
+  const index = { groupOf, groups }
+  variantIndexCache.set(manager, index)
+  return index
+}
+
+export const getMessageVariants = (manager: SessionManager, userEntryId: string): MessageVariants | undefined => {
+  const { groupOf, groups } = buildVariantIndex(manager)
+  const key = groupOf.get(userEntryId)
+  const group = key === undefined ? undefined : groups.get(key)
+  if (!group || group.length < 2) return undefined
+  return { index: group.indexOf(userEntryId), total: group.length, entryIds: [...group] }
+}
+
+const thinkingLevelOnPath = (path: SessionEntry[]): string | null => {
+  for (let index = path.length - 1; index >= 0; index--) {
+    const entry = path[index] as any
+    if (entry.type === 'thinking_level_change' && typeof entry.thinkingLevel === 'string') return entry.thinkingLevel
+  }
+  return null
 }
 
 // ── Service ──────────────────────────────────────────────────────────────────
 
 export class PiConversationService {
 
-  // ── Session File Resolution ──────────────────────────────────────────────
-
-  /**
-   * Get the session file path for a conversation branch.
-   */
-  async getSessionFile(conversationId: string, branchId?: string): Promise<string | null> {
-    const sessions = await getAllPiSessionMetadata(conversationId)
-
-    if (!sessions || Object.keys(sessions).length === 0) return null
-
-    // If branchId specified, get that branch's session file
-    if (branchId && sessions[branchId]?.sessionFile) {
-      return sessions[branchId].sessionFile
+  /** Active-path display messages plus the path's thinking level. */
+  async getView(conversationId: string): Promise<ConversationView> {
+    const view = await piSessionStore.read(conversationId)
+    if (!view?.tipId) return { messages: [], thinkingLevel: null }
+    const path = view.manager.getBranch(view.tipId)
+    return {
+      messages: this.entriesToMessages(path, view.manager),
+      thinkingLevel: thinkingLevelOnPath(path),
     }
+  }
 
-    // Otherwise, get main branch session file
-    const mainSessionFile = await this.getMainBranchSessionFile(conversationId)
-    if (mainSessionFile) {
-      return mainSessionFile
-    }
-
-    // Fallback: return first available session file
-    const firstSession = Object.values(sessions)[0] as any
-    return firstSession?.sessionFile || null
+  async getMessages(conversationId: string): Promise<ConversationMessage[]> {
+    return (await this.getView(conversationId)).messages
   }
 
   /**
-   * Get the main branch session file for a conversation.
+   * Explicitly select a path. Selecting a user variant continues from the
+   * newest entry below it, so the database only records the choice itself.
    */
-  private async getMainBranchSessionFile(conversationId: string): Promise<string | null> {
-    const sessions = await getAllPiSessionMetadata(conversationId)
-    return sessions?.main?.sessionFile || null
+  async selectEntry(conversationId: string, entryId: string): Promise<{ tipId: string | null }> {
+    const view = await piSessionStore.read(conversationId)
+    if (!view?.manager.getEntry(entryId)) throw new ConversationEntryError(`Entry not found: ${entryId}`)
+    const at = new Date()
+    await piSessionStore.setSelection(conversationId, entryId, at)
+    return { tipId: resolveSessionTip(view.manager, { entryId, at }) }
   }
 
-  // ── Branch Operations ───────────────────────────────────────────────────
-
   /**
-   * List all branches for a conversation.
-   * Returns at least one 'main' branch even if no sessions exist yet.
+   * Validate an edit target. Editing a user turn re-prompts from its parent in
+   * the same session file, creating a sibling branch (see the Runtime Worker's
+   * replaceUserEntryId handling).
    */
-  async listBranches(conversationId: string): Promise<BranchInfo[]> {
-    const sessions = await getAllPiSessionMetadata(conversationId)
+  async prepareUserTurnReplacement(conversationId: string, userEntryId: string): Promise<{ parentEntryId: string | null }> {
+    const view = await piSessionStore.read(conversationId)
+    const entry = view?.manager.getEntry(userEntryId)
+    if (!entry) throw new ConversationEntryError(`Entry not found: ${userEntryId}`)
+    if (!isUserMessage(entry)) throw new ConversationEntryError(`Only user messages can be edited: ${userEntryId}`)
+    return { parentEntryId: entry.parentId }
+  }
 
-    const branches: BranchInfo[] = []
+  async prepareFailedTurnRetry(
+    conversationId: string,
+    userEntryId: string
+  ): Promise<{ parentEntryId: string | null; prompt: string; content: string }> {
+    const view = await piSessionStore.read(conversationId)
+    if (!view?.tipId) throw new ConversationEntryError('Session file not found')
 
-    // Always include main branch
-    branches.push({
-      id: 'main',
-      branchName: 'main',
-      parentBranchId: null,
-      forkMessageId: null,
-      sessionFile: sessions.main?.sessionFile,
-      leafEntryId: sessions.main?.leafEntryId || undefined,
-      thinkingLevel: sessions.main?.thinkingLevel,
-    })
+    const branch = view.manager.getBranch(view.tipId)
+    const userIndex = branch.findIndex(entry => entry.id === userEntryId)
+    if (userIndex < 0) throw new ConversationEntryError(`Entry not found on active path: ${userEntryId}`)
 
-    // Add other branches (edit branches)
-    for (const [branchId, info] of Object.entries(sessions) as [string, any][]) {
-      if (branchId === 'main') continue
-      branches.push({
-        id: branchId,
-        branchName: branchId.startsWith('edit-') ? `edit-${branchId.slice(5, 13)}` : branchId,
-        parentBranchId: info.parentBranchId || null,
-        forkMessageId: info.forkMessageId || null,
-        sessionFile: info.sessionFile,
-        leafEntryId: info.leafEntryId || undefined,
-        thinkingLevel: info.thinkingLevel,
-      })
+    const userEntry = branch[userIndex]
+    if (!isUserMessage(userEntry)) throw new ConversationEntryError(`Only user messages can be retried: ${userEntryId}`)
+
+    const laterEntries = branch.slice(userIndex + 1)
+    if (laterEntries.some(entry => isUserMessage(entry))) {
+      throw new ConversationEntryError('Only the latest user turn can be retried')
     }
 
-    return branches
-  }
+    const finalAssistant = [...laterEntries]
+      .reverse()
+      .find((entry): entry is SessionMessageEntry => entry.type === 'message' && entry.message.role === 'assistant')
+    const assistantMessage = finalAssistant?.message as any
+    const failed = assistantMessage
+      && (assistantMessage.stopReason === 'error'
+        || assistantMessage.stopReason === 'aborted'
+        || !!assistantMessage.errorMessage)
+    if (!failed) throw new ConversationEntryError('Only a failed turn can be retried')
 
-  /**
-   * Get messages for a branch.
-   */
-  async getBranchMessages(conversationId: string, branchId: string): Promise<ConversationMessage[]> {
-    try {
-      // The branch metadata already includes both the file and saved leaf.
-      // Reuse one snapshot instead of querying the same metadata twice on the
-      // history loading path. Keep legacy session-file fallback when needed.
-      const branchMeta = await this.getBranchMeta(conversationId, branchId)
-      const sessionFile = branchMeta?.sessionFile || await this.getSessionFile(conversationId, branchId)
-      if (!sessionFile) return []
-      const sm = SessionManager.open(sessionFile)
-      const branch = getSessionBranch(sm, branchMeta?.leafEntryId)
-      return this.entriesToMessages(branch, branchMeta)
-    } catch (err) {
-      console.error('[PiConversationService] Failed to read branch messages:', err)
-      return []
+    const prompt = this.extractUserContent(userEntry.message)
+    if (!prompt) throw new ConversationEntryError('Cannot retry an empty user message')
+
+    return {
+      parentEntryId: userEntry.parentId,
+      prompt,
+      content: this.parseInjectedContext(prompt).content,
     }
   }
 
@@ -196,9 +271,9 @@ export class PiConversationService {
    * A run can survive context_compact/tree navigation. Its buffered events still
    * include messages committed on the old path, which must not be replayed below
    * the new path's summary. Only exclude verified off-path commits: a descendant
-   * of the saved leaf may simply be newer than the last metadata update.
+   * of the tip may simply be newer than this read.
    */
-  async getStreamReplayState(conversationId: string, branchId: string, events: readonly unknown[]): Promise<ChatStreamReplayState> {
+  async getStreamReplayState(conversationId: string, events: readonly unknown[]): Promise<ChatStreamReplayState> {
     const commits = events.filter((event): event is Extract<ChatEvent, { type: 'pi_user_entry' | 'pi_assistant_entry' }> => {
       if (!event || typeof event !== 'object') return false
       const candidate = event as Record<string, unknown>
@@ -211,17 +286,13 @@ export class PiConversationService {
     if (!commits.length) return { excludedMessageIds: [] }
 
     try {
-      const branchMeta = await this.getBranchMeta(conversationId, branchId)
-      const sessionFile = branchMeta?.sessionFile || await this.getSessionFile(conversationId, branchId)
-      if (!sessionFile) return { excludedMessageIds: [] }
-      const manager = SessionManager.open(sessionFile)
-      const branch = getSessionBranch(manager, branchMeta?.leafEntryId)
-      const leafId = branch.at(-1)?.id
-      if (!leafId) return { excludedMessageIds: [] }
-      const activeIds = new Set(branch.map(entry => entry.id))
+      const view = await piSessionStore.read(conversationId)
+      if (!view?.tipId) return { excludedMessageIds: [] }
+      const { manager, tipId, sessionFile } = view
+      const activeIds = new Set(manager.getBranch(tipId).map(entry => entry.id))
       const excludedMessageIds = commits.filter(event => {
         if (event.sessionFile !== sessionFile || activeIds.has(event.entryId) || !manager.getEntry(event.entryId)) return false
-        return !manager.getBranch(event.entryId).some(entry => entry.id === leafId)
+        return !manager.getBranch(event.entryId).some(entry => entry.id === tipId)
       }).map(event => event.messageId)
       return { excludedMessageIds: [...new Set(excludedMessageIds)] }
     } catch {
@@ -230,232 +301,15 @@ export class PiConversationService {
     }
   }
 
-  /**
-   * Get messages for a branch, excluding streaming messages.
-   */
-  async getMessagesForContext(conversationId: string, branchId?: string): Promise<ConversationMessage[]> {
-    const branch = branchId
-      ? await this.getBranchMessages(conversationId, branchId)
-      : await this.getMainBranchMessages(conversationId)
-
-    // Filter out in-progress streaming messages
-    return branch.filter((m) => !m.isError || m.content)
-  }
-
-  /**
-   * Get messages for the main branch.
-   */
-  async getMainBranchMessages(conversationId: string): Promise<ConversationMessage[]> {
-    return this.getBranchMessages(conversationId, 'main')
-  }
-
-  /**
-   * Switch to a different branch and return its messages.
-   */
-  async switchBranch(conversationId: string, branchId: string): Promise<ConversationMessage[]> {
-    return this.getBranchMessages(conversationId, branchId)
-  }
-
-  // ── Branch Creation ─────────────────────────────────────────────────────
-
-  /**
-   * Create a new branch by editing a message.
-   */
-  async prepareFailedTurnRetry(
-    conversationId: string,
-    branchId: string,
-    userEntryId: string
-  ): Promise<{ parentEntryId: string | null; prompt: string; content: string }> {
-    const sessionFile = await this.getSessionFile(conversationId, branchId)
-    if (!sessionFile) throw new Error('Session file not found')
-
-    const sm = SessionManager.open(sessionFile)
-    const branch = sm.getBranch()
-    const userIndex = branch.findIndex(entry => entry.id === userEntryId)
-    if (userIndex < 0) throw new Error(`Entry not found on active branch: ${userEntryId}`)
-
-    const userEntry = branch[userIndex]
-    if (userEntry.type !== 'message' || userEntry.message.role !== 'user') {
-      throw new Error(`Only user messages can be retried: ${userEntryId}`)
-    }
-
-    const laterEntries = branch.slice(userIndex + 1)
-    if (laterEntries.some(entry => entry.type === 'message' && entry.message.role === 'user')) {
-      throw new Error('Only the latest user turn can be retried')
-    }
-
-    const finalAssistant = [...laterEntries]
-      .reverse()
-      .find((entry): entry is SessionMessageEntry => entry.type === 'message' && entry.message.role === 'assistant')
-    const assistantMessage = finalAssistant?.message as any
-    const failed = assistantMessage
-      && (assistantMessage.stopReason === 'error'
-        || assistantMessage.stopReason === 'aborted'
-        || !!assistantMessage.errorMessage)
-    if (!failed) throw new Error('Only a failed turn can be retried')
-
-    const prompt = this.extractUserContent(userEntry.message)
-    if (!prompt) throw new Error('Cannot retry an empty user message')
-
-    return {
-      parentEntryId: userEntry.parentId,
-      prompt,
-      content: this.parseInjectedContext(prompt).content,
-    }
-  }
-
-  async createBranchFromEdit(
-    conversationId: string,
-    sourceBranchId: string,
-    editEntryId: string,
-    _newContent: string,
-    _context?: ConversationMessage['context'],
-    forkDisplayMessageId?: string
-  ): Promise<{ branchId: string; forkEntryId: string | null; sessionFile: string }> {
-    const sessionFile = await this.getSessionFile(conversationId, sourceBranchId)
-    if (!sessionFile) throw new Error('Session file not found')
-
-    const sm = SessionManager.open(sessionFile)
-
-    // To edit a user turn, fork from its parent so the original user message
-    // and its assistant reply are excluded. Editing the root user is special:
-    // there is no parent entry, so create a materialized empty child session.
-    const resolvedEditEntryId = editEntryId
-    const entry = sm.getEntry(resolvedEditEntryId)
-    if (!entry) throw new Error(`Entry not found: ${editEntryId}`)
-    if (entry.type !== 'message' || entry.message.role !== 'user') {
-      throw new Error(`Only user messages can be edited: ${editEntryId}`)
-    }
-
-    const forkEntryId = entry.parentId
-    let newSessionFile: string
-    if (forkEntryId) {
-      const branchedSessionFile = sm.createBranchedSession(forkEntryId)
-      if (!branchedSessionFile) throw new Error('Failed to create branch')
-      newSessionFile = branchedSessionFile
-    } else {
-      const rootSession = SessionManager.create(sm.getCwd(), sm.getSessionDir(), {
-        parentSession: sessionFile,
-      })
-      const rootSessionFile = rootSession.getSessionFile()
-      const header = rootSession.getHeader()
-      if (!rootSessionFile || !header) throw new Error('Failed to create root edit branch')
-
-      // SessionManager defers writing a new file until a user or assistant
-      // message. Materialize the public header now so PiService can reopen this
-      // exact empty session before it appends the edited root prompt.
-      await writeFile(rootSessionFile, `${JSON.stringify(header)}\n`, { flag: 'wx' })
-      newSessionFile = rootSessionFile
-    }
-
-    const newBranchId = `edit-${Date.now()}`
-    await this.saveSessionInfo(conversationId, newBranchId, newSessionFile, forkEntryId, {
-      parentBranchId: sourceBranchId,
-      forkMessageId: forkDisplayMessageId || resolvedEditEntryId,
-      forkParentEntryId: forkEntryId,
-    })
-
-    return { branchId: newBranchId, forkEntryId, sessionFile: newSessionFile }
-  }
-
-  // ── Context Management ──────────────────────────────────────────────────
-
-  /**
-   * Append context entry to a session.
-   */
-  async appendContextEntry(
-    conversationId: string,
-    branchId: string,
-    context: ConversationMessage['context']
-  ): Promise<void> {
-    const sessionFile = await this.getSessionFile(conversationId, branchId)
-    if (!sessionFile) return
-
-    const sm = SessionManager.open(sessionFile)
-    sm.appendCustomEntry('yarc-context', context)
-  }
-
-  // ── Session Info Management ─────────────────────────────────────────────
-
-  /**
-   * Save session info to conversations metadata.
-   */
-  async saveSessionInfo(
-    conversationId: string,
-    branchId: string,
-    sessionFile: string,
-    leafEntryId?: string | null,
-    branchMeta: { parentBranchId?: string | null; forkMessageId?: string | null; forkParentEntryId?: string | null } = {},
-    runtimeMeta: { sessionId?: string; model?: string; thinkingLevel?: string } = {}
-  ): Promise<void> {
-    await prisma.$transaction(async (tx) => {
-      // Serialize metadata read-modify-write with model-setting and other session writes.
-      const rows = await tx.$queryRaw<Array<{ metadata: unknown }>>`
-        SELECT metadata FROM conversations WHERE id = ${conversationId}::uuid FOR UPDATE
-      `
-      const conv = rows[0]
-      // A conversation may have been deleted while the worker was draining.
-      if (!conv) return
-
-      const meta = { ...((conv.metadata || {}) as Record<string, unknown>) } as any
-      if (!meta.pi) meta.pi = {}
-      if (!meta.pi.sessions) meta.pi.sessions = {}
-      const previous = meta.pi.sessions[branchId] || {}
-
-      meta.pi.sessions[branchId] = {
-        ...previous,
-        sessionFile,
-        leafEntryId,
-        ...(runtimeMeta.sessionId !== undefined ? { sessionId: runtimeMeta.sessionId } : {}),
-        ...(runtimeMeta.model !== undefined ? { model: runtimeMeta.model } : {}),
-        ...(runtimeMeta.thinkingLevel !== undefined ? { thinkingLevel: runtimeMeta.thinkingLevel } : {}),
-        parentBranchId: branchMeta.parentBranchId ?? previous.parentBranchId ?? null,
-        forkMessageId: branchMeta.forkMessageId ?? previous.forkMessageId ?? null,
-        forkParentEntryId: branchMeta.forkParentEntryId ?? previous.forkParentEntryId ?? null,
-        updatedAt: new Date().toISOString(),
-      }
-
-      await tx.conversation.update({
-        where: { id: conversationId },
-        data: { metadata: meta as any },
-      })
-    })
-  }
-
-  /**
-   * Get the leaf entry ID for a branch.
-   */
-  async getLeafEntryId(conversationId: string, branchId: string): Promise<string | null> {
-    const branchMeta = await this.getBranchMeta(conversationId, branchId)
-    return branchMeta?.leafEntryId || null
-  }
-
-  private async getBranchMeta(conversationId: string, branchId: string): Promise<any | null> {
-    const conv = await prisma.conversation.findUnique({
-      where: { id: conversationId },
-      select: { metadata: true },
-    })
-    const meta = (conv?.metadata || {}) as any
-    return meta?.pi?.sessions?.[branchId] || null
-  }
-
   // ── Entry to Message Conversion ─────────────────────────────────────────
 
   /**
-   * Convert session entries to ConversationMessage array.
+   * Convert active-path entries to ConversationMessage array. `manager` is the
+   * whole session tree, used to attach sibling variants to user turns.
    */
-  private entriesToMessages(entries: SessionEntry[], branchMeta?: any): ConversationMessage[] {
+  entriesToMessages(entries: SessionEntry[], manager?: SessionManager): ConversationMessage[] {
     const messages: ConversationMessage[] = []
     const toolResultMap = new Map<string, { text: string; details?: unknown }>() // toolCallId -> result
-    const forkMessageId = typeof branchMeta?.forkMessageId === 'string'
-      ? branchMeta.forkMessageId
-      : null
-    const hasForkParentMetadata = !!branchMeta && Object.prototype.hasOwnProperty.call(branchMeta, 'forkParentEntryId')
-    const forkParentEntryId = typeof branchMeta?.forkParentEntryId === 'string'
-      ? branchMeta.forkParentEntryId
-      : null
-    let forkParentSeen = hasForkParentMetadata && forkParentEntryId === null
-    let forkMapped = false
 
     // First pass: collect tool results
     for (const entry of entries) {
@@ -469,21 +323,15 @@ export class PiConversationService {
       }
     }
 
-    // Second pass: convert messages. A yarc-context custom entry may sit
-    // between the fork parent and edited user, so map by branch order rather
-    // than requiring the user's direct parentId to equal forkParentEntryId.
+    // Second pass: convert messages
     for (const entry of entries) {
-      const isForkParent = !forkParentSeen && entry.id === forkParentEntryId
-      if (isForkParent) forkParentSeen = true
-
       const message = this.entryToMessage(entry, toolResultMap)
-      if (message) {
-        if (message.role === 'user' && forkMessageId && forkParentSeen && !isForkParent && !forkMapped) {
-          message.forkFromMessageId = forkMessageId
-          forkMapped = true
-        }
-        messages.push(message)
+      if (!message) continue
+      if (message.role === 'user' && manager) {
+        const variants = getMessageVariants(manager, message.id)
+        if (variants) message.variants = variants
       }
+      messages.push(message)
     }
 
     // Pi keeps provider-error assistant entries from every automatic retry in
@@ -500,6 +348,7 @@ export class PiConversationService {
       return true
     })
   }
+
 
   /**
    * Convert a single entry to ConversationMessage.

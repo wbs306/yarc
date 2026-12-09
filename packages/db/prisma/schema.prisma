@@ -101,6 +101,11 @@ model Conversation {
   model         String?
   systemPrompt  String?  @map("system_prompt")
   metadata      Json     @default("{}")
+  /// The single Pi session JSONL owning this conversation's whole message tree.
+  piSessionFile     String?   @unique @map("pi_session_file")
+  /// Last explicit path selection (variant switch or tree navigation).
+  piSelectedEntryId String?   @map("pi_selected_entry_id")
+  piSelectedAt      DateTime? @map("pi_selected_at")
   createdAt     DateTime @default(now()) @map("created_at")
   updatedAt     DateTime @default(now()) @map("updated_at")
 

@@ -14,13 +14,19 @@ export interface Message {
 }
 export interface Conversation { id: string; paperId: string | null; projectId: string | null; title: string; model: string | null; modelSettings?: ConversationModelSettings | null; createdAt: string; updatedAt: string }
 export interface ModelInfo { id: string; name: string; provider: string; model?: string; reasoning?: boolean; images?: boolean; contextWindow?: string; maxTokens?: string; thinkingLevels?: string[]; source?: string }
-export interface BranchInfo { id: string; branchName: string; parentBranchId: string | null; forkMessageId: string | null; thinkingLevel?: string | null }
+/** Sibling user turns at one position of the conversation tree (from the API). */
+export interface MessageVariants { index: number; total: number; entryIds: string[] }
+interface ConversationHistory { messages: Message[]; thinkingLevel: string | null }
 interface ConversationHistoryPreload {
   conversationId: string
-  branchId: string
-  branches: Promise<BranchInfo[] | null>
-  messages: Promise<Message[] | null>
+  history: Promise<ConversationHistory | null>
 }
+/**
+ * A conversation owns one Pi session whose branches (edits, retries, /tree)
+ * live inside it; the server returns the active path. The runtime key and the
+ * message cache still carry this constant view id.
+ */
+export const SESSION_VIEW_ID = 'main'
 export type AgentInteractionKind = 'confirm' | 'select' | 'input' | 'editor' | 'questionnaire' | 'notification'
 export interface AgentInteractionRequest {
   type: 'agent_interaction_request'
@@ -56,7 +62,6 @@ export interface BtwItem {
 }
 export interface ContextUsageInfo { tokens: number | null; contextWindow: number; percent: number | null; model?: string }
 
-const BRANCH_KEY = 'yarc-conv-branches'
 const CONVERSATION_KEY = 'yarc-current-conversations'
 const CONVERSATION_SCOPE_KEY = 'yarc-chat-scope'
 const GLOBAL_CONVERSATION_SCOPE = '__global__'
@@ -127,11 +132,9 @@ export const useChatStore = defineStore('chat', () => {
   const composerUpdate = ref<{ text: string; selectionStart: number; selectionEnd: number; revision: number } | null>(null)
   const currentContextUsage = ref<ContextUsageInfo | null>(null)
 
-  // Branches
-  const branches = ref<BranchInfo[]>([])
+  // Session view: SESSION_VIEW_ID while a conversation is loaded, else null.
   const currentBranchId = ref<string | null>(null)
   const branchCache = ref<Map<string, Message[]>>(new Map())
-  const convBranchPrefs = new Map<string, string>()
 
   // Streaming
   const isStreaming = ref(false)
@@ -166,7 +169,7 @@ export const useChatStore = defineStore('chat', () => {
   const streamConnectionTokens = new Map<string, number>()
   let conversationSelectionSeq = 0
   let conversationFetchSeq = 0
-  let branchSelectionSeq = 0
+  let variantSelectionSeq = 0
 
   // PDF context
   const pdfContext = ref<{
@@ -344,7 +347,7 @@ export const useChatStore = defineStore('chat', () => {
         isBranchSummary: piMsg.isBranchSummary,
         branchSummary: piMsg.branchSummary,
         branchSummaryLabel: piMsg.branchSummaryLabel,
-        forkFromMessageId: piMsg.forkFromMessageId,
+        variants: piMsg.variants as MessageVariants | undefined,
         streamStatus: 'completed',
       },
       createdAt: piMsg.timestamp,
@@ -368,15 +371,17 @@ export const useChatStore = defineStore('chat', () => {
 
   const reconcilePendingUserMessage = (messages: Message[], pendingUser: Message) => {
     const next = cloneMessage(pendingUser)
-    const retryFromMessageId = typeof next.metadata?.retryFromMessageId === 'string'
-      ? next.metadata.retryFromMessageId
+    // Edits and failed-turn retries replace the displayed turn and everything
+    // after it; the replaced turn remains in the session as a sibling variant.
+    const replacesMessageId = typeof next.metadata?.replacesMessageId === 'string'
+      ? next.metadata.replacesMessageId
       : ''
 
-    if (retryFromMessageId) {
-      const retryIndex = messages.findIndex(message => message.id === retryFromMessageId && message.role === 'user')
-      if (retryIndex >= 0) {
-        next.metadata.context = messages[retryIndex].metadata?.context ?? next.metadata.context
-        messages.splice(retryIndex, messages.length - retryIndex, next)
+    if (replacesMessageId) {
+      const replacedIndex = messages.findIndex(message => message.id === replacesMessageId && message.role === 'user')
+      if (replacedIndex >= 0) {
+        if (!next.metadata.context) next.metadata.context = messages[replacedIndex].metadata?.context ?? null
+        messages.splice(replacedIndex, messages.length - replacedIndex, next)
         return
       }
     }
@@ -405,12 +410,6 @@ export const useChatStore = defineStore('chat', () => {
     branchCache.value.set(branchId, [...arr])
   }
 
-  const loadPrefs = () => {
-    try { const s = localStorage.getItem(BRANCH_KEY); if (s) { for (const [k, v] of Object.entries(JSON.parse(s)) as [string, string][]) convBranchPrefs.set(k, v) } } catch {}
-  }
-  const savePrefs = () => {
-    try { const o: Record<string, string> = {}; for (const [k, v] of convBranchPrefs.entries()) o[k] = v; localStorage.setItem(BRANCH_KEY, JSON.stringify(o)) } catch {}
-  }
   const conversationScopeKey = (scope: string | null) => scope || GLOBAL_CONVERSATION_SCOPE
   const conversationPrefs = new Map<string, string>()
   const loadConversationPrefs = () => {
@@ -429,7 +428,6 @@ export const useChatStore = defineStore('chat', () => {
       localStorage.setItem(CONVERSATION_KEY, JSON.stringify(values))
     } catch {}
   }
-  loadPrefs()
   loadConversationPrefs()
 
   const settingsWrites = new Map<string, Promise<void>>()
@@ -782,10 +780,9 @@ export const useChatStore = defineStore('chat', () => {
         void deleteEmptyConv(previousConversationId)
       }
       conversationSelectionSeq++
-      branchSelectionSeq++
+      variantSelectionSeq++
       currentConvId.value = null
       branchCache.value.clear()
-      branches.value = []
       currentBranchId.value = null
       currentContextUsage.value = null
       clearRuntimeUi()
@@ -826,40 +823,28 @@ export const useChatStore = defineStore('chat', () => {
 
   // No reactive writes here: speculative responses may belong to a removed
   // conversation, a deleted branch, or a workspace the user has already left.
-  const preloadConversationHistory = (convId: string): ConversationHistoryPreload => {
-    const branchId = convBranchPrefs.get(convId) || 'main'
+  const fetchConversationHistory = async (convId: string): Promise<ConversationHistory> => {
+    const result = await api.getConversationMessages(convId)
     return {
-      conversationId: convId,
-      branchId,
-      branches: api.getBranches(convId).then(result => result.branches || []).catch(() => null),
-      messages: currentConvId.value === convId && branchCache.value.has(branchId)
-        ? Promise.resolve(null)
-        : api.switchBranch(convId, branchId)
-            .then(result => (result.messages || []).map(message => convertPiMessage(message, convId, branchId)))
-            .catch(() => null),
+      messages: (result.messages || []).map(message => convertPiMessage(message, convId, SESSION_VIEW_ID)),
+      thinkingLevel: result.thinkingLevel ?? null,
     }
   }
 
-  const loadBranches = async (convId: string): Promise<BranchInfo[]> => {
-    let loaded: BranchInfo[] = []
-    try {
-      const r = await api.getBranches(convId)
-      loaded = r.branches || []
-    } catch {}
-    // A slower response for a conversation that is no longer selected must
-    // not replace the current conversation's branch selector.
-    if (currentConvId.value === convId) branches.value = loaded
-    return loaded
-  }
+  const preloadConversationHistory = (convId: string): ConversationHistoryPreload => ({
+    conversationId: convId,
+    history: currentConvId.value === convId && branchCache.value.has(SESSION_VIEW_ID)
+      ? Promise.resolve(null)
+      : fetchConversationHistory(convId).catch(() => null),
+  })
 
-  /** Load messages for a branch (cache-first). */
-  const loadBranchMsgs = async (convId: string, branchId: string, force = false): Promise<Message[]> => {
+  /** Load the conversation's active path (cache-first unless forced). */
+  const loadBranchMsgs = async (convId: string, branchId: string = SESSION_VIEW_ID, force = false): Promise<Message[]> => {
     if (currentConvId.value === convId && !force && branchCache.value.has(branchId)) {
       return branchCache.value.get(branchId)!
     }
     try {
-      const r = await api.switchBranch(convId, branchId)
-      const msgs = (r.messages || []).map((m: any) => convertPiMessage(m, convId, branchId))
+      const msgs = (await fetchConversationHistory(convId)).messages
       // branchCache is scoped to the selected conversation. Ignore late loads
       // from a stream or selection that belongs to a conversation left behind.
       if (currentConvId.value === convId) setBranchMessages(branchId, msgs)
@@ -869,7 +854,7 @@ export const useChatStore = defineStore('chat', () => {
 
   const loadContextUsage = async (convId: string, branchId: string) => {
     try {
-      const r = await api.getConversationContextUsage(convId, branchId)
+      const r = await api.getConversationContextUsage(convId)
       if (currentConvId.value === convId && currentBranchId.value === branchId) currentContextUsage.value = r.contextUsage
     } catch {
       if (currentConvId.value === convId && currentBranchId.value === branchId) currentContextUsage.value = null
@@ -972,7 +957,7 @@ export const useChatStore = defineStore('chat', () => {
     conversationPrefs.set(conversationScopeKey(conversationScope.value), id)
     saveConversationPrefs()
     const selection = ++conversationSelectionSeq
-    branchSelectionSeq++
+    variantSelectionSeq++
     const previousConversationId = currentConvId.value
 
     // A chat producer is server-owned and continues after its WebSocket is
@@ -988,12 +973,10 @@ export const useChatStore = defineStore('chat', () => {
       deleteEmptyConv(previousConversationId)
     }
 
-    // Clear conversation-scoped branch state immediately because branch IDs
-    // (e.g. 'main') are only unique within a single conversation. This also
-    // avoids briefly rendering the previous conversation's branch selector.
+    // Clear conversation-scoped view state immediately: the cache key is the
+    // constant session view id, unique only within a single conversation.
     if (previousConversationId !== id) {
       branchCache.value.clear()
-      branches.value = []
       currentBranchId.value = null
       currentContextUsage.value = null
       clearRuntimeUi()
@@ -1028,41 +1011,35 @@ export const useChatStore = defineStore('chat', () => {
       // Model settings and history are independent. Keep send() waiting on
       // settingsLoad, but do not hide messages behind a slow settings request.
       const settingsForSelection = settingsLoad
-      const history = preloaded?.conversationId === id ? preloaded : preloadConversationHistory(id)
-      const loadedBranches = await history.branches ?? await loadBranches(id)
+      const preload = preloaded?.conversationId === id ? preloaded : preloadConversationHistory(id)
+      const target = SESSION_VIEW_ID
+      currentBranchId.value = target
+      let history = await preload.history
       if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-      branches.value = loadedBranches
-
-      const pref = convBranchPrefs.get(id)
-      const main = loadedBranches.find(b => b.branchName === 'main')
-      const target = (pref && loadedBranches.find(b => b.id === pref)?.id) || main?.id || loadedBranches[0]?.id
-
-      if (target) {
-        currentBranchId.value = target
-        const preloadedMessages = history.branchId === target ? await history.messages : null
-        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-        if (preloadedMessages !== null) setBranchMessages(target, preloadedMessages)
-        else await loadBranchMsgs(id, target)
-        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-        historyLoading.value = false
-        // History is already rendered. Both requests may wait for the same Pi
-        // Runtime to start, so issue them together instead of back to back.
-        // The runtime snapshot still finishes before attachStream because it
-        // resets runtime UI state that the stream replay then fills in.
-        await Promise.all([settingsForSelection, loadContextUsage(id, target), loadRuntimeSnapshot(id, target)])
-        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
-        if (!conversation?.modelSettings && revision === settingsRevision) {
-          const level = loadedBranches.find(b => b.id === target)?.thinkingLevel
-          if (level && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)) {
-            reasoningEffort.value = level as ChatThinkingLevel
-          }
+      if (history) setBranchMessages(target, history.messages)
+      else if (!branchCache.value.has(target)) {
+        // No preload (or it failed): fetch once more. Reselecting the active
+        // conversation keeps its cache, which may hold a live stream.
+        try { history = await fetchConversationHistory(id) } catch (err) {
+          history = null
+          if (selection === conversationSelectionSeq && currentConvId.value === id) chatError.value = `加载对话历史失败：${(err as Error).message}`
         }
-      } else {
-        currentBranchId.value = null
-        currentContextUsage.value = null
-        await settingsForSelection
+        if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+        setBranchMessages(target, history?.messages || [])
       }
+      historyLoading.value = false
+      // History is already rendered. Both requests may wait for the same Pi
+      // Runtime to start, so issue them together instead of back to back.
+      // The runtime snapshot still finishes before attachStream because it
+      // resets runtime UI state that the stream replay then fills in.
+      await Promise.all([settingsForSelection, loadContextUsage(id, target), loadRuntimeSnapshot(id, target)])
       if (selection !== conversationSelectionSeq || currentConvId.value !== id) return
+      if (!conversation?.modelSettings && revision === settingsRevision) {
+        const level = history?.thinkingLevel
+        if (level && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(level)) {
+          reasoningEffort.value = level as ChatThinkingLevel
+        }
+      }
 
       syncStream()
       refreshActiveInteraction()
@@ -1075,22 +1052,25 @@ export const useChatStore = defineStore('chat', () => {
     }
   }
 
-  const switchBranch = async (branchId: string) => {
+  /**
+   * Show another version of a user turn. The server records the selection and
+   * returns the new active path (continuing from that version's newest reply).
+   */
+  const selectVariant = async (entryId: string) => {
     const convId = currentConvId.value
-    if (!convId || currentBranchId.value === branchId) return
-    const selection = ++branchSelectionSeq
-    convBranchPrefs.set(convId, branchId)
-    savePrefs()
-
-    // Switch immediately so late responses from a previous branch selection
-    // cannot move the UI back to an older choice.
-    currentBranchId.value = branchId
-    if (!branchCache.value.has(branchId)) await loadBranchMsgs(convId, branchId)
-    if (selection !== branchSelectionSeq || currentConvId.value !== convId || currentBranchId.value !== branchId) return
-    await loadContextUsage(convId, branchId)
-    if (selection !== branchSelectionSeq || currentConvId.value !== convId || currentBranchId.value !== branchId) return
-    clearRuntimeUi()
-    await loadRuntimeSnapshot(convId, branchId)
+    if (!convId || !entryId || isStreaming.value) return
+    const selection = ++variantSelectionSeq
+    try {
+      const result = await api.selectConversationEntry(convId, entryId)
+      if (selection !== variantSelectionSeq || currentConvId.value !== convId) return
+      setBranchMessages(SESSION_VIEW_ID, (result.messages || []).map(message => convertPiMessage(message, convId, SESSION_VIEW_ID)))
+      chatError.value = ''
+    } catch (err) {
+      if (selection === variantSelectionSeq && currentConvId.value === convId) chatError.value = (err as Error).message || '切换版本失败'
+      return
+    }
+    await loadContextUsage(convId, SESSION_VIEW_ID)
+    detectSubagentRuns().catch(() => {})
   }
 
   // New conversations belong to the selected chat scope unless a caller asks
@@ -1115,7 +1095,7 @@ export const useChatStore = defineStore('chat', () => {
       detachConversationStream(previousConversationId)
     }
     conversationSelectionSeq++
-    branchSelectionSeq++
+    variantSelectionSeq++
     conversations.value.unshift(r.conversation)
     currentConvId.value = r.conversation.id
     settingsLoadError = ''
@@ -1125,12 +1105,8 @@ export const useChatStore = defineStore('chat', () => {
     chatError.value = ''
     pendingEmptyConvs.add(r.conversation.id)
     branchCache.value.clear()
-    branches.value = []
-    currentBranchId.value = null
-    currentContextUsage.value = null
-    await loadBranches(r.conversation.id)
-    const main = branches.value.find(b => b.branchName === "main")
-    if (main) { currentBranchId.value = main.id; branchCache.value.set(main.id, []) }
+    currentBranchId.value = SESSION_VIEW_ID
+    branchCache.value.set(SESSION_VIEW_ID, [])
     currentContextUsage.value = null
     syncStream()
     return r.conversation
@@ -1324,13 +1300,13 @@ export const useChatStore = defineStore('chat', () => {
       const nextId = conversations.value[0]?.id
       currentConvId.value = null
       if (nextId) await selectConversation(nextId)
-      else { branches.value = []; currentBranchId.value = null }
+      else currentBranchId.value = null
     }
   }
 
   // ── Send message ──────────────────────────────────────────────────
 
-  const sendMessage = async (content: string, opts: { editMessageId?: string; editForkMessageId?: string; retryMessageId?: string; currentResource?: CurrentChatResource } = {}) => {
+  const sendMessage = async (content: string, opts: { editMessageId?: string; retryMessageId?: string; currentResource?: CurrentChatResource } = {}) => {
     chatError.value = ''
     let assistantMsg: Message | null = null
     let convId = ''
@@ -1378,9 +1354,8 @@ export const useChatStore = defineStore('chat', () => {
         type: 'chat', content, model: currentModel.value || undefined,
         thinking_enabled: thinkingEnabled,
         ...(thinkingEnabled ? { reasoning_effort: reasoningEffort.value as ThinkingLevel } : {}),
-        context: requestContext || undefined, branchId: currentBranchId.value || undefined,
+        context: requestContext || undefined,
         ...(opts.editMessageId ? { editMessageId: opts.editMessageId } : {}),
-        ...(opts.editForkMessageId ? { editForkMessageId: opts.editForkMessageId } : {}),
         ...(opts.retryMessageId ? { retryMessageId: opts.retryMessageId } : {}),
       }, streamConnectionToken)
     } catch (e) {
@@ -1467,7 +1442,7 @@ export const useChatStore = defineStore('chat', () => {
             return
           }
 
-          if (d.type !== 'stream_start' && d.type !== 'runtime_branch_changed' && d.type !== 'branch_messages' && !isCurrentRuntimeEvent(d)) return
+          if (d.type !== 'stream_start' && !isCurrentRuntimeEvent(d)) return
 
           if (d.type === 'stream_start') {
             if (typeof d.conversationTitle === 'string' && d.conversationTitle) {
@@ -1478,32 +1453,12 @@ export const useChatStore = defineStore('chat', () => {
               }
             }
 
-            if (d.branch?.id) {
-              const exists = branches.value.findIndex(b => b.id === d.branch.id)
-              if (exists >= 0) branches.value[exists] = d.branch
-              else branches.value = [...branches.value, d.branch]
-            }
-
-            // Switch to new branch if provided
-            if (d.branchId) {
-              const previousBranchId = currentBranchId.value
-              currentBranchId.value = d.branchId
-              convBranchPrefs.set(convId, d.branchId)
-              savePrefs()
-
-              // Copy the previous branch cache as a temporary placeholder,
-              // but deep-clone it so later streaming mutations stay isolated.
-              if (previousBranchId && previousBranchId !== d.branchId && !branchCache.value.has(d.branchId)) {
-                const previousMessages = branchCache.value.get(previousBranchId) || []
-                setBranchMessages(d.branchId, previousMessages)
-              }
-            }
-
-            // Ensure cache array exists for this branch
-            const bid = currentBranchId.value || ''
+            // Ensure the session view's cache exists
+            const bid = currentBranchId.value || SESSION_VIEW_ID
             ensureBranchMessages(bid)
 
-            // Add/update user message
+            // Add/update the user message. Edits and retries replace the
+            // displayed turn and everything after it (see replacesMessageId).
             if (d.userMessage) {
               const arr = branchCache.value.get(bid)!
               reconcilePendingUserMessage(arr, d.userMessage)
@@ -1512,7 +1467,7 @@ export const useChatStore = defineStore('chat', () => {
 
             // Create assistant placeholder and get the cached reference
             // (appendToBranch clones, so we must use the cached copy for live mutations).
-            const created: Message = { id: d.messageId, conversationId: convId, branchId: d.branchId, role: 'assistant', content: '', toolCalls: null, metadata: { pending: true, segments: [], streamStatus: 'streaming' }, createdAt: new Date().toISOString() }
+            const created: Message = { id: d.messageId, conversationId: convId, branchId: bid, role: 'assistant', content: '', toolCalls: null, metadata: { pending: true, segments: [], streamStatus: 'streaming' }, createdAt: new Date().toISOString() }
             appendToBranch(bid, created)
             msg = branchCache.value.get(bid)!.slice(-1)[0]!
             if (!streamEventSequences.has(created.id)) streamEventSequences.set(created.id, 0)
@@ -1530,9 +1485,9 @@ export const useChatStore = defineStore('chat', () => {
             flushBranchTextQueues(bid, convId)
             if (streamFailed) {
               // The server sends `done` only after Pi has finished persisting
-              // the session. Reload the failed branch as well as successful
-              // branches so temporary pending IDs are replaced by canonical
-              // Pi entry IDs before the user can edit this turn again.
+              // the session. Reload after failures as well as successes so
+              // temporary pending IDs are replaced by canonical Pi entry IDs
+              // (and variants) before the user can edit this turn again.
               finalizeFailedStream(convId, bid, msg)
             }
 
@@ -1541,7 +1496,6 @@ export const useChatStore = defineStore('chat', () => {
                 await loadBranchMsgs(convId, bid, true)
                 await loadContextUsage(convId, bid)
               }
-              await loadBranches(convId)
             } catch {
               // Terminal stream settlement must not depend on a follow-up
               // reconciliation request. The next normal branch load retries it.
@@ -1563,18 +1517,6 @@ export const useChatStore = defineStore('chat', () => {
             streamFailed = true
             if (msg) applyEvent(d, msg, convId)
             else if (convId === currentConvId.value) chatError.value = d.message || '发送失败'
-            return
-          }
-
-          // When a new branch is created (edit), the server sends the full
-          // message list for the new branch. Use these as the authoritative
-          // source — discard any messages copied from the previous branch.
-          if (d.type === 'branch_messages' && d.branchId && d.messages) {
-            const byId = new Map<string, Message>()
-            for (const m of d.messages) byId.set(m.id, convertPiMessage(m, convId, d.branchId))
-            const final: Message[] = d.messages.map((m: Message) => byId.get(m.id)!)
-            setBranchMessages(d.branchId, final)
-            // Note: msg will be set when stream_start arrives
             return
           }
 
@@ -1724,7 +1666,7 @@ export const useChatStore = defineStore('chat', () => {
   }
 
   const applyEvent = (d: any, fallbackMessage: Message, c: string, options: { immediateText?: boolean; replay?: boolean } = {}) => {
-    if (d.type !== 'runtime_branch_changed' && !isCurrentRuntimeEvent(d)) return
+    if (!isCurrentRuntimeEvent(d)) return
     const m = resolveEventAssistant(d, fallbackMessage, c)
     switch (d.type) {
       case 'assistant_message_start':
@@ -1827,17 +1769,6 @@ export const useChatStore = defineStore('chat', () => {
       case 'runtime_state':
         runtimeState.value = d.state || ''
         if (Array.isArray(d.commands)) runtimeCommands.value = d.commands
-        break
-      case 'runtime_branch_changed':
-        if (d.previousConversationId && d.previousConversationId !== d.conversationId && d.previousConversationId === currentConvId.value) {
-          void fetchConversations(conversationScope.value).then(() => selectConversation(d.conversationId))
-        } else if (d.conversationId === currentConvId.value) {
-          currentBranchId.value = d.branchId
-          convBranchPrefs.set(d.conversationId, d.branchId)
-          savePrefs()
-          void loadBranches(d.conversationId)
-          void loadBranchMsgs(d.conversationId, d.branchId, true)
-        }
         break
       // UI Context bridge events
       case 'agent_ui_status': {
@@ -2077,7 +2008,7 @@ export const useChatStore = defineStore('chat', () => {
           attachedToActiveStream = typeof d.branchId === 'string'
           return
         }
-        if (d.type !== 'runtime_branch_changed' && d.type !== 'branch_messages' && !isCurrentRuntimeEvent(d)) return
+        if (!isCurrentRuntimeEvent(d)) return
         if (!acceptStreamEvent(sm.id, d)) return
         if (d.type === 'done') {
           streamCompleted = true
@@ -2177,7 +2108,7 @@ export const useChatStore = defineStore('chat', () => {
   return {
     conversations, currentConvId, messages, historyLoading, models, modelsError, chatError, pendingPrompt, composerUpdate, currentContextUsage,
     currentModel, reasoningEffort, isStreaming, streamingConvId, streamingMessageId, streamingContent,
-    pdfContext, branches, currentBranchId, branchCache, interactions, activeInteractionId, activeInteraction,
+    pdfContext, currentBranchId, branchCache, interactions, activeInteractionId, activeInteraction,
     notificationInteractions, btwItems, btwPanelOpen,
     uiStatus, uiWidgets, uiFooterText, uiFooterSurfaceId, uiHeaderLines, uiHeaderSurfaceId, uiTitle, uiWorking, toolsExpanded,
     runtimeCommands, runtimeState, tuiSurfaces,
@@ -2185,7 +2116,7 @@ export const useChatStore = defineStore('chat', () => {
     conversationScope,
     setCurrentModel, setReasoningEffort, fetchConversations, setConversationScope, fetchModels,
     createConversation, renameConversation, deleteConversation, selectConversation,
-    sendMessage, stopStreaming, switchBranch, respondInteraction, dismissInteraction,
+    sendMessage, stopStreaming, selectVariant, respondInteraction, dismissInteraction,
     hideInteraction, openInteraction, questionnaireForTool,
     loadRuntimeSnapshot, syncComposer, getRuntimeAutocomplete, applyRuntimeAutocomplete, sendTuiInput, resizeTui, closeTui,
     askBtw, cancelBtw, insertBtwAnswer, sendBtwAsMainMessage, handleBtwEvent, clearBtwItems,

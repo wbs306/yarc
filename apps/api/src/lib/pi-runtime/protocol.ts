@@ -36,7 +36,13 @@ export interface RuntimePromptPayload {
   model?: string
   thinkingLevel?: string
   thinkingEnabled?: boolean
-  retryMessageId?: string
+  /** Active path tip resolved by the host; the worker aligns its leaf before running. */
+  leafEntryId?: string | null
+  /**
+   * Re-prompt in place of this user entry (edit or failed-turn retry): the
+   * worker navigates to its parent so the new turn becomes a sibling branch.
+   */
+  replaceUserEntryId?: string
 }
 
 export interface RuntimeCompactPayload {
@@ -46,6 +52,7 @@ export interface RuntimeCompactPayload {
   model?: string
   thinkingLevel?: string
   thinkingEnabled?: boolean
+  leafEntryId?: string | null
 }
 
 export type RuntimeHostMessage =
@@ -53,6 +60,7 @@ export type RuntimeHostMessage =
   | { type: 'prompt'; payload: RuntimePromptPayload }
   | { type: 'compact'; payload: RuntimeCompactPayload }
   | { type: 'abort'; runId: string }
+  | { type: 'set_leaf'; leafEntryId: string }
   | { type: 'reload'; generation: number; reason: string }
   | { type: 'dispose'; reason: string }
   | { type: 'tool_result'; requestId: string; ok: boolean; result?: unknown; error?: string }

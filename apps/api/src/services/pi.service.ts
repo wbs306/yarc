@@ -11,8 +11,7 @@ import { config } from '../lib/config.js'
 import { llamaCppServiceManager } from '../lib/model-service-manager.js'
 import { assertGlobalFilesPathSafe } from '../lib/global-files-path.js'
 import { applyAgentWorkspaceEnv, ensureAgentWorkspace, readAgentSettings } from '../lib/agent-workspace.js'
-import { getPiSessionMetadata, savePiSessionMetadata } from '../lib/pi-metadata.js'
-import { restoreSessionLeaf } from '../lib/pi-session-leaf.js'
+import { CONVERSATION_SESSION_KEY, loadSessionSnapshot, piSessionStore } from './pi-session-store.js'
 import { modelRefOf, resolveModelRef, toModelRef } from '../lib/model-ref.js'
 import { DEFAULT_CHAT_SYSTEM_PROMPT } from '../lib/prompts.js'
 import { agentInteractionRegistry } from '../lib/agent-interaction-registry.js'
@@ -123,19 +122,12 @@ export class PiService {
   }
 
   private async hasCommittedAssistantEntry(sessionFile: string | undefined, entryIds: string[]): Promise<boolean> {
-    if (!sessionFile || !entryIds.length || !(await this.fileExists(sessionFile))) return false
+    if (!sessionFile || !entryIds.length) return false
     try {
-      await this.initPi()
-      if (!this.piModule) return false
-      const agentWorkspace = await ensureAgentWorkspace()
-      const { SessionManager } = this.piModule
-      const sessionManager = SessionManager.open(
-        sessionFile,
-        join(config.dataDir, '.pi', 'agent', 'sessions'),
-        agentWorkspace.cwd,
-      )
+      const snapshot = loadSessionSnapshot(sessionFile)
+      if (!snapshot) return false
       return entryIds.some(entryId => {
-        const entry = sessionManager.getEntry?.(entryId)
+        const entry: any = snapshot.getEntry(entryId)
         return entry?.type === 'message' && entry.message?.role === 'assistant'
       })
     } catch {
@@ -143,125 +135,12 @@ export class PiService {
     }
   }
 
-  /** Read Pi session metadata from Conversation.metadata.pi.sessions[branchId]. */
-  /** Save Pi session file path and leaf entry ID to Conversation.metadata.pi.sessions[branchId]. */
-  private async savePiSessionInfo(
-    conversationId: string,
-    branchId: string,
-    session: any
-  ): Promise<void> {
-    try {
-      const sessionFile = session.sessionFile
-      if (!sessionFile) return
-
-      await savePiSessionMetadata(conversationId, branchId, {
-        sessionFile,
-        sessionId: session.sessionId,
-        leafEntryId: session.sessionManager?.getLeafId?.() || null,
-        model: modelRefOf(session.model) || null,
-        thinkingLevel: session.thinkingLevel || null,
-        updatedAt: new Date().toISOString(),
-      })
-    } catch (err) {
-      console.warn('[PiService] savePiSessionInfo failed:', err)
-    }
-  }
-
   /**
-   * Delete Pi session files associated with a conversation.
-   * Called when a conversation is deleted to clean up disk.
+   * Delete a conversation's Pi session storage. Called after the conversation's
+   * Runtime has been disposed.
    */
-  async deleteSessionFiles(metadata: Record<string, unknown> | null | undefined): Promise<void> {
-    const piSessions = (metadata as any)?.pi?.sessions
-    if (!piSessions || typeof piSessions !== 'object') return
-
-    const { unlink } = await import('node:fs/promises')
-    for (const [branchId, info] of Object.entries(piSessions) as Array<[string, any]>) {
-      const sessionFile = info?.sessionFile
-      if (!sessionFile) continue
-      try {
-        if (await this.fileExists(sessionFile)) {
-          await unlink(sessionFile)
-          console.log(`[PiService] Deleted session file for branch ${branchId}: ${sessionFile}`)
-        }
-      } catch (err) {
-        console.warn(`[PiService] Failed to delete session file ${sessionFile}:`, err)
-      }
-    }
-  }
-
-  /**
-   * Resolve a SessionManager for a conversation branch.
-   * - If Conversation.metadata.pi.sessions[branchId].sessionFile exists and the file is on disk,
-   *   reopens the existing session (preserves Pi agent history, tool calls, compaction).
-   * - Otherwise creates a new persistent session.
-   * - Falls back to SessionManager.inMemory() when Pi is unavailable.
-   */
-  private async resolveSessionManager(
-    conversationId: string | undefined,
-    branchId: string | undefined,
-    cwd: string
-  ): Promise<any> {
-    const { SessionManager } = this.piModule
-    const sessionDir = join(config.dataDir, '.pi', 'agent', 'sessions')
-    await mkdir(sessionDir, { recursive: true })
-
-    if (!conversationId || !branchId) {
-      return SessionManager.inMemory(cwd)
-    }
-
-    try {
-      const info = await getPiSessionMetadata(conversationId, branchId)
-      const sessionFile = info?.sessionFile
-      if (sessionFile && await this.fileExists(sessionFile)) {
-        console.log(`[PiService] Reopening Pi session: ${sessionFile}`)
-        const sessionManager = SessionManager.open(sessionFile, sessionDir, cwd)
-        restoreSessionLeaf(sessionManager, info?.leafEntryId)
-        return sessionManager
-      }
-    } catch (err) {
-      console.warn('[PiService] Failed to open existing session, creating new:', err)
-    }
-
-    console.log('[PiService] Creating new Pi session for branch', branchId)
-    return SessionManager.create(cwd, sessionDir)
-  }
-
-  /**
-   * Phase 2: Fork a Pi session for an edited-message branch.
-   *
-   * When a user edits a YARC message and creates a new branch, this method
-   * forks the corresponding Pi session so the new branch gets its own session
-   * file that shares history up to the fork point.
-   *
-   * @returns The new session file path, or null if forking is not possible
-   *          (e.g. old data without Pi entry mapping).
-   */
-  async forkSessionForBranch(
-    conversationId: string,
-    sourceBranchId: string,
-    forkFromParentEntryId: string
-  ): Promise<string | null> {
-    await this.initPi()
-    if (!this.piModule) return null
-
-    try {
-      const info = await getPiSessionMetadata(conversationId, sourceBranchId)
-      if (!info?.sessionFile || !(await this.fileExists(info.sessionFile))) return null
-
-      const { SessionManager } = this.piModule
-      const agentWorkspace = await ensureAgentWorkspace()
-      const sessionDir = join(config.dataDir, '.pi', 'agent', 'sessions')
-      await mkdir(sessionDir, { recursive: true })
-
-      const sm = SessionManager.open(info.sessionFile, sessionDir, agentWorkspace.cwd)
-      sm.branch(forkFromParentEntryId)
-      const newSessionFile = sm.createBranchedSession(forkFromParentEntryId)
-      return newSessionFile || null
-    } catch (err) {
-      console.warn('[PiService] forkSessionForBranch failed:', err)
-      return null
-    }
+  async deleteConversationSessions(conversationId: string, sessionFile?: string | null): Promise<void> {
+    await piSessionStore.deleteConversationSessions(conversationId, sessionFile)
   }
 
   /** Filter models by enabledModels patterns from Pi settings. Returns all models if no patterns configured. */
@@ -366,6 +245,15 @@ export class PiService {
     await this.runtimeRegistry?.disposeConversation(conversationId, reason)
   }
 
+  isConversationRuntimeBusy(conversationId: string): boolean {
+    return this.runtimeRegistry?.isBusy(conversationId) ?? false
+  }
+
+  /** Let an idle Runtime follow a newly selected path (runs re-align anyway). */
+  followConversationSelection(conversationId: string, tipId: string | null): void {
+    this.runtimeRegistry?.setLeaf({ conversationId, branchId: CONVERSATION_SESSION_KEY }, tipId)
+  }
+
   async getRuntimeSnapshot(key: PiRuntimeKey) {
     return this.getRuntimeRegistry().ensureSnapshot(key)
   }
@@ -409,9 +297,11 @@ export class PiService {
       const prompt = typeof userMessage?.content === 'string' ? userMessage.content : ''
       try {
         // A committed assistant in Pi JSONL is already canonical. Verify the
-        // entry in the actual Session file instead of trusting a journal event
-        // that may have been written just before a process crash.
-        if (await this.hasCommittedAssistantEntry(run.sessionFile, run.commitState.assistantEntryIds)) {
+        // entry in the conversation's current Session file (entry IDs survive
+        // session migration) instead of trusting a journal event that may have
+        // been written just before a process crash.
+        const currentSessionFile = (await piSessionStore.getRef(run.conversationId))?.sessionFile || run.sessionFile
+        if (await this.hasCommittedAssistantEntry(currentSessionFile || undefined, run.commitState.assistantEntryIds)) {
           await runJournalStore.remove(run.conversationId, run.runId)
           recovered += 1
           continue
@@ -419,7 +309,7 @@ export class PiService {
 
         // Extension-only runs have no user prompt to reconstruct. Their partial
         // deltas are not promoted into canonical Pi JSONL.
-        if (!prompt || !run.branchId) {
+        if (!prompt) {
           await runJournalStore.remove(run.conversationId, run.runId)
           recovered += 1
           continue
@@ -427,8 +317,6 @@ export class PiService {
 
         const persisted = await this.persistFailedTurn({
           conversationId: run.conversationId,
-          branchId: run.branchId,
-          sessionFile: run.sessionFile,
           prompt,
           errorMessage: 'Generation interrupted by an API or Runtime Worker restart',
           initialLeafId: run.initialLeafId,
@@ -465,10 +353,9 @@ export class PiService {
 
   async getConversationContextUsage(
     conversationId: string,
-    branchId = 'main'
   ): Promise<{ tokens: number | null; contextWindow: number; percent: number | null; model?: string } | null> {
     try {
-      const snapshot = await this.getRuntimeRegistry().ensureSnapshot({ conversationId, branchId })
+      const snapshot = await this.getRuntimeRegistry().ensureSnapshot({ conversationId, branchId: CONVERSATION_SESSION_KEY })
       if (snapshot.contextUsage) return snapshot.contextUsage
     } catch (err) {
       console.warn('[PiService] Runtime context usage unavailable, using read-only fallback:', (err as Error).message)
@@ -478,21 +365,16 @@ export class PiService {
     if (!this.piModule) return null
     await this.refreshPiState()
 
-    const { createAgentSession, DefaultResourceLoader, SessionManager } = this.piModule
+    const { createAgentSession, DefaultResourceLoader } = this.piModule
     const agentWorkspace = await ensureAgentWorkspace()
-    const sessionDir = join(config.dataDir, '.pi', 'agent', 'sessions')
 
-    const [conv, info] = await Promise.all([
-      prisma.conversation.findUnique({ where: { id: conversationId }, select: { model: true } }),
-      getPiSessionMetadata(conversationId, branchId),
-    ])
+    const conv = await prisma.conversation.findUnique({ where: { id: conversationId }, select: { model: true, piSessionFile: true } })
     if (!conv) return null
 
-    const modelId = conv.model || info?.model || undefined
+    const modelId = conv.model || undefined
     const model: any = await resolveModelRef(this.modelRuntime, modelId)
 
-    const sessionFile = info?.sessionFile
-    if (!sessionFile || !(await this.fileExists(sessionFile))) {
+    if (!conv.piSessionFile || !(await this.fileExists(conv.piSessionFile))) {
       const contextWindow = Number(model?.contextWindow || 0)
       return {
         tokens: 0,
@@ -512,8 +394,9 @@ export class PiService {
       })
       await resourceLoader.reload()
 
-      const sessionManager = SessionManager.open(sessionFile, sessionDir, agentWorkspace.cwd)
-      restoreSessionLeaf(sessionManager, info?.leafEntryId)
+      // Read-only fallback: evaluate an in-memory copy of the active path so a
+      // second AgentSession never writes into the canonical session file.
+      const sessionManager = await piSessionStore.openReadOnlyCopy(conversationId, agentWorkspace.cwd)
       const result = await createAgentSession({
         sessionManager,
         settingsManager: createSessionSettings(agentWorkspace.cwd, agentWorkspace.agentDir),
@@ -1218,7 +1101,6 @@ export class PiService {
 
   async answerSideQuestion(options: {
     conversationId: string
-    branchId?: string
     model?: string
     reasoningEffort?: string
     thinkingEnabled?: boolean
@@ -1256,11 +1138,7 @@ export class PiService {
     // Copy the active, compaction-aware context into an in-memory Session.
     // A second AgentSession must never append side-question messages to the
     // long-lived Runtime Worker's canonical JSONL file.
-    const sourceSessionManager = await this.resolveSessionManager(
-      options.conversationId,
-      options.branchId,
-      agentWorkspace.cwd
-    )
+    const sourceSessionManager = await piSessionStore.openReadOnlyCopy(options.conversationId, agentWorkspace.cwd)
     const sessionManager = SessionManager.inMemory(agentWorkspace.cwd)
     for (const message of sourceSessionManager.buildSessionContext?.().messages || []) {
       sessionManager.appendMessage(message)
@@ -1348,9 +1226,9 @@ export class PiService {
     return { answer: answer.trim() || 'Pi 没有返回内容。', thinking: thinking || undefined, events }
   }
 
+  /** Manual /compact always runs in the conversation's Runtime Worker, the only writer of its session file. */
   async *compactEvents(options: {
     conversationId?: string
-    branchId?: string
     assistantMessageId?: string
     model?: string
     reasoningEffort?: string
@@ -1358,173 +1236,55 @@ export class PiService {
     customInstructions?: string
     _cancelled?: string
   }): AsyncGenerator<ChatEvent> {
-    if (options.conversationId && options.branchId && options.assistantMessageId) {
-      const key = { conversationId: options.conversationId, branchId: options.branchId }
-      let unregisterAbortHandler: (() => void) | null = null
-      if (options._cancelled) {
-        unregisterAbortHandler = chatStreamControl.registerAbortHandler(options._cancelled, () => {
-          void this.getRuntimeRegistry().abort(key, options.assistantMessageId!)
-        })
-      }
-      try {
-        yield* this.getRuntimeRegistry().compact({
-          key,
-          runId: options.assistantMessageId,
-          assistantMessageId: options.assistantMessageId,
-          customInstructions: options.customInstructions,
-          model: options.model,
-          thinkingLevel: options.reasoningEffort,
-          thinkingEnabled: options.thinkingEnabled,
-        })
-      } finally {
-        unregisterAbortHandler?.()
-      }
-      return
-    }
-
-    await this.initPi()
-
-    if (!this.piModule) {
-      yield { type: 'error', message: 'Pi SDK not available' }
+    if (!options.conversationId || !options.assistantMessageId) {
+      yield { type: 'error', message: '上下文压缩需要一个对话' }
       yield { type: 'done' }
       return
     }
-    await this.refreshPiState()
-
-    const { createAgentSession, DefaultResourceLoader } = this.piModule
-    const agentWorkspace = await ensureAgentWorkspace()
-
-    const model: any = await resolveModelRef(this.modelRuntime, options.model)
-
-    let resourceLoader: any
-    try {
-      resourceLoader = new DefaultResourceLoader({
-        cwd: agentWorkspace.cwd,
-        agentDir: agentWorkspace.agentDir,
-        agentsFilesOverride: (base: { agentsFiles: Array<{ path: string; content: string }> }) => filterAgentContextFiles(base, agentWorkspace),
-        systemPromptOverride: (baseSystemPrompt?: string) => baseSystemPrompt?.trim() || DEFAULT_CHAT_SYSTEM_PROMPT,
-      })
-      await resourceLoader.reload()
-    } catch (err) {
-      console.error('[PiService] ResourceLoader error for compaction:', err)
-      yield { type: 'error', message: `ResourceLoader init failed: ${(err as Error).message}` }
-      yield { type: 'done' }
-      return
-    }
-
-    const sessionManager = await this.resolveSessionManager(
-      options.conversationId,
-      options.branchId,
-      agentWorkspace.cwd
-    )
-
-    let session: any
-    try {
-      const result = await createAgentSession({
-        sessionManager,
-        settingsManager: createSessionSettings(agentWorkspace.cwd, agentWorkspace.agentDir),
-        modelRuntime: this.modelRuntime,
-        ...(model ? { model: this.modelForSession(model) } : {}),
-        resourceLoader,
-        customTools: this.createWorkspaceToolOverrides(agentWorkspace.cwd),
-      })
-      session = result.session
-    } catch (err) {
-      console.error('[PiService] Compaction session creation failed:', err)
-      yield { type: 'error', message: `Session creation failed: ${(err as Error).message}` }
-      yield { type: 'done' }
-      return
-    }
-
-    session.setThinkingLevel(resolveSessionThinkingLevel(options))
+    const key = { conversationId: options.conversationId, branchId: CONVERSATION_SESSION_KEY }
     let unregisterAbortHandler: (() => void) | null = null
-    let releaseLlama: (() => void) | null = null
-
+    if (options._cancelled) {
+      unregisterAbortHandler = chatStreamControl.registerAbortHandler(options._cancelled, () => {
+        void this.getRuntimeRegistry().abort(key, options.assistantMessageId!)
+      })
+    }
     try {
-      releaseLlama = (await llamaCppServiceManager.acquire()).release
-      if (options._cancelled) {
-        unregisterAbortHandler = chatStreamControl.registerAbortHandler(options._cancelled, () => {
-          session.abortCompaction?.()
-        })
-      }
-
-      yield { type: 'compaction_start' }
-      console.log('[PiService] Sending /compact to Pi SDK', options.customInstructions ? 'with custom instructions' : '')
-
-      const result = await session.compact(options.customInstructions)
-      if (options._cancelled && chatStreamControl.isCancelled(options._cancelled)) return
-
-      yield {
-        type: 'compaction_complete',
-        summary: result.summary,
-        tokensBefore: result.tokensBefore,
-        estimatedTokensAfter: result.estimatedTokensAfter,
-      }
-
-      const contextWindow = Number(session.model?.contextWindow || 0)
-      const tokens = typeof result.estimatedTokensAfter === 'number' ? result.estimatedTokensAfter : null
-      yield {
-        type: 'context_usage',
-        tokens,
-        contextWindow,
-        percent: contextWindow > 0 && tokens !== null ? (tokens / contextWindow) * 100 : null,
-        model: modelRefOf(session.model),
-      }
-      yield { type: 'done' }
-    } catch (err) {
-      if (!(options._cancelled && chatStreamControl.isCancelled(options._cancelled))) {
-        yield { type: 'error', message: `上下文压缩失败：${(err as Error).message || '未知错误'}` }
-        yield { type: 'done' }
-      }
+      yield* this.getRuntimeRegistry().compact({
+        key,
+        runId: options.assistantMessageId,
+        assistantMessageId: options.assistantMessageId,
+        customInstructions: options.customInstructions,
+        model: options.model,
+        thinkingLevel: options.reasoningEffort,
+        thinkingEnabled: options.thinkingEnabled,
+      })
     } finally {
-      if (options.conversationId && options.branchId) {
-        await this.savePiSessionInfo(options.conversationId, options.branchId, session)
-      }
-      releaseLlama?.()
       unregisterAbortHandler?.()
-      agentInteractionRegistry.cancelByStream(options.assistantMessageId || '', 'session_disposed')
-      try {
-        await session.dispose()
-      } catch (err) {
-        console.warn('[PiService] Compaction session dispose failed:', (err as Error).message)
-      }
     }
   }
 
   /** Best-effort canonical persistence for failures before prompt() takes ownership. */
   async persistFailedTurn(options: {
     conversationId?: string
-    branchId?: string
     prompt: string
     errorMessage: string
     sessionManager?: any
-    sessionFile?: string
     initialLeafId?: string | null
     model?: string
     assistantModel?: any
   }): Promise<boolean> {
-    if (!options.conversationId || !options.branchId || !options.errorMessage) return false
+    if (!options.conversationId || !options.errorMessage) return false
 
     try {
       let sessionManager = options.sessionManager
       if (!sessionManager) {
+        // Single writer: while a Runtime Worker exists it owns the session file
+        // and persists its own failed turns.
+        if (this.runtimeRegistry?.hasRuntime(options.conversationId)) return false
         await this.initPi()
         if (!this.piModule) return false
         const agentWorkspace = await ensureAgentWorkspace()
-        if (options.sessionFile && await this.fileExists(options.sessionFile)) {
-          const { SessionManager } = this.piModule
-          sessionManager = SessionManager.open(
-            options.sessionFile,
-            join(config.dataDir, '.pi', 'agent', 'sessions'),
-            agentWorkspace.cwd,
-          )
-        } else {
-          sessionManager = await this.resolveSessionManager(
-            options.conversationId,
-            options.branchId,
-            agentWorkspace.cwd
-          )
-        }
+        sessionManager = await piSessionStore.openForWrite(options.conversationId, agentWorkspace.cwd)
       }
 
       let assistantModel = options.assistantModel
@@ -1553,13 +1313,8 @@ export class PiService {
       )
 
       const sessionFile = sessionManager.getSessionFile?.()
-      if (!sessionFile) return false
-      await savePiSessionMetadata(options.conversationId, options.branchId, {
-        sessionFile,
-        sessionId: sessionManager.getSessionId?.(),
-        leafEntryId: sessionManager.getLeafId?.() || null,
-        updatedAt: new Date().toISOString(),
-      })
+      if (!sessionFile || sessionManager.isPersisted?.() === false) return false
+      await piSessionStore.recordSessionFile(options.conversationId, sessionFile)
       return true
     } catch (err) {
       console.warn('[PiService] Failed to persist errored turn:', (err as Error).message)
@@ -1577,11 +1332,11 @@ export class PiService {
     prompt: string
     reasoningEffort?: string
     thinkingEnabled?: boolean
-    retryMessageId?: string
+    replaceUserEntryId?: string
     _cancelled?: string  // messageId to check for cancellation
   }): AsyncGenerator<ChatEvent> {
-    if (options.conversationId && options.branchId && options.assistantMessageId) {
-      const key = { conversationId: options.conversationId, branchId: options.branchId }
+    if (options.conversationId && options.assistantMessageId) {
+      const key = { conversationId: options.conversationId, branchId: CONVERSATION_SESSION_KEY }
       let unregisterAbortHandler: (() => void) | null = null
       if (options._cancelled) {
         unregisterAbortHandler = chatStreamControl.registerAbortHandler(options._cancelled, () => {
@@ -1598,7 +1353,7 @@ export class PiService {
           model: options.model,
           thinkingLevel: options.reasoningEffort,
           thinkingEnabled: options.thinkingEnabled,
-          retryMessageId: options.retryMessageId,
+          replaceUserEntryId: options.replaceUserEntryId,
         })
       } finally {
         unregisterAbortHandler?.()
@@ -1630,13 +1385,10 @@ export class PiService {
     // Resolve model: use requested model or fall back to first available
     const model: any = await resolveModelRef(this.modelRuntime, options.model)
 
-    // Resolve the persistent session before fallible resource/session setup so
-    // a setup error can still be represented by canonical user/error entries.
-    const sessionManager = await this.resolveSessionManager(
-      options.conversationId,
-      options.branchId,
-      agentWorkspace.cwd
-    )
+    // Without a Runtime run this is a detached, in-memory turn (e.g. subagent
+    // control actions): it may read the conversation's active path but must
+    // never append to its canonical session file.
+    const sessionManager = await piSessionStore.openReadOnlyCopy(options.conversationId, agentWorkspace.cwd)
     const initialLeafId = sessionManager.getLeafId?.() || null
 
     // Keep Pi scoped to YARC's data directory so paper parse output, notes,
@@ -1982,10 +1734,6 @@ export class PiService {
         }
       }
 
-      // Persist the Pi session file path so the next turn reopens this session.
-      if (options.conversationId && options.branchId) {
-        await this.savePiSessionInfo(options.conversationId, options.branchId, session)
-      }
       releaseLlama?.()
       unregisterAbortHandler?.()
       agentInteractionRegistry.cancelByStream(options.assistantMessageId || '', 'session_disposed')

@@ -4,8 +4,8 @@ import { setImmediate } from 'node:timers/promises'
 import { createPinia } from 'pinia'
 import { useChatStore } from './chat'
 
-const json = (body: unknown) => new Response(JSON.stringify(body), {
-  status: 200,
+const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), {
+  status,
   headers: { 'Content-Type': 'application/json' },
 })
 const deferredResponse = () => {
@@ -13,10 +13,9 @@ const deferredResponse = () => {
   const promise = new Promise<Response>(done => { resolve = done })
   return { promise, resolve }
 }
-const setupBrowser = (preferences: Record<string, string>, branches: Record<string, string> = {}) => {
+const setupBrowser = (preferences: Record<string, string>) => {
   const storage = new Map([
     ['yarc-current-conversations', JSON.stringify(preferences)],
-    ['yarc-conv-branches', JSON.stringify(branches)],
   ])
   Object.defineProperty(globalThis, 'localStorage', {
     configurable: true,
@@ -30,34 +29,31 @@ const setupBrowser = (preferences: Record<string, string>, branches: Record<stri
 const conversation = (id: string, projectId: string | null = null) => ({
   id, projectId, paperId: null, title: id, model: null, createdAt: '', updatedAt: '',
 })
-const mainBranch = { id: 'main', branchName: 'main', parentBranchId: null, forkMessageId: null }
-const history = (id: string) => ({ messages: [{ id, role: 'user', content: id }] })
+const history = (id: string, extra: Record<string, unknown> = {}) => ({ messages: [{ id, role: 'user', content: id, ...extra }], thinkingLevel: null })
 const auxiliaryResponse = (url: string): Response => {
   if (url.endsWith('/model-settings')) return json({ model: null, modelSettings: null })
-  if (url.includes('/context-usage?')) return json({ contextUsage: null })
+  if (url.endsWith('/context-usage')) return json({ contextUsage: null })
   if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { state: 'idle', commands: [], surfaces: [], uiEvents: [] } })
   if (url.endsWith('/streaming-message')) return json({ message: null })
   throw new Error(`Unexpected request: ${url}`)
 }
 
 test('refresh preloads saved history alongside the list but displays it only after scope validation', async t => {
-  setupBrowser({ 'project-a': 'saved' }, { saved: 'edit-a' })
+  setupBrowser({ 'project-a': 'saved' })
   const list = deferredResponse()
   const calls: string[] = []
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
     calls.push(url)
     if (url === '/api/conversations?projectId=project-a') return list.promise
-    if (url.endsWith('/saved/branches')) return json({ branches: [mainBranch, { ...mainBranch, id: 'edit-a', branchName: 'edit-a' }] })
-    if (url.endsWith('/saved/switch-branch/edit-a')) return json(history('saved-history'))
+    if (url.endsWith('/saved/messages')) return json(history('saved-history'))
     return auxiliaryResponse(url)
   })
   const store = useChatStore(createPinia())
   const loading = store.setConversationScope('project-a')
   try {
     await setImmediate()
-    assert.ok(calls.some(url => url.endsWith('/saved/branches')))
-    assert.ok(calls.some(url => url.endsWith('/saved/switch-branch/edit-a')))
+    assert.ok(calls.some(url => url.endsWith('/saved/messages')))
     assert.deepEqual(store.messages, [])
     assert.equal(store.currentConvId, null)
   } finally {
@@ -65,62 +61,19 @@ test('refresh preloads saved history alongside the list but displays it only aft
     await loading
   }
   assert.equal(store.currentConvId, 'saved')
-  assert.equal(store.currentBranchId, 'edit-a')
-  assert.equal(store.messages[0]?.id, 'saved-history')
-  assert.equal(calls.filter(url => url.endsWith('/saved/switch-branch/edit-a')).length, 1)
-})
-
-test('selecting a conversation fetches its expected history before the branch list returns', async t => {
-  setupBrowser({})
-  const branches = deferredResponse()
-  const calls: string[] = []
-  t.mock.method(globalThis, 'fetch', async input => {
-    const url = String(input)
-    calls.push(url)
-    if (url.endsWith('/selected/branches')) return branches.promise
-    if (url.endsWith('/selected/switch-branch/main')) return json(history('ready'))
-    return auxiliaryResponse(url)
-  })
-  const store = useChatStore(createPinia())
-  const loading = store.selectConversation('selected')
-  try {
-    await setImmediate()
-    assert.ok(calls.some(url => url.endsWith('/selected/switch-branch/main')))
-    assert.deepEqual(store.messages, [])
-  } finally {
-    branches.resolve(json({ branches: [mainBranch] }))
-    await loading
-  }
-  assert.equal(store.messages[0]?.id, 'ready')
-})
-
-test('a deleted saved branch falls back to the server main branch without displaying speculative content', async t => {
-  setupBrowser({ __global__: 'saved' }, { saved: 'deleted' })
-  t.mock.method(globalThis, 'fetch', async input => {
-    const url = String(input)
-    if (url === '/api/conversations?projectId=') return json({ conversations: [conversation('saved')] })
-    if (url.endsWith('/saved/branches')) return json({ branches: [mainBranch] })
-    if (url.endsWith('/switch-branch/deleted')) return json(history('must-not-display'))
-    if (url.endsWith('/switch-branch/main')) return json(history('main-history'))
-    return auxiliaryResponse(url)
-  })
-  const store = useChatStore(createPinia())
-  await store.setConversationScope(null)
   assert.equal(store.currentBranchId, 'main')
-  assert.deepEqual(store.messages.map(message => message.id), ['main-history'])
+  assert.equal(store.messages[0]?.id, 'saved-history')
+  assert.equal(calls.filter(url => url.endsWith('/saved/messages')).length, 1)
 })
 
 test('late preloads for a removed preferred conversation never replace the selected conversation', async t => {
   setupBrowser({ __global__: 'removed' })
-  const oldBranches = deferredResponse()
   const oldHistory = deferredResponse()
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
     if (url === '/api/conversations?projectId=') return json({ conversations: [conversation('valid')] })
-    if (url.endsWith('/removed/branches')) return oldBranches.promise
-    if (url.endsWith('/removed/switch-branch/main')) return oldHistory.promise
-    if (url.endsWith('/valid/branches')) return json({ branches: [mainBranch] })
-    if (url.endsWith('/valid/switch-branch/main')) return json(history('valid-history'))
+    if (url.endsWith('/removed/messages')) return oldHistory.promise
+    if (url.endsWith('/valid/messages')) return json(history('valid-history'))
     return auxiliaryResponse(url)
   })
   const store = useChatStore(createPinia())
@@ -128,7 +81,6 @@ test('late preloads for a removed preferred conversation never replace the selec
     await store.setConversationScope(null)
     assert.equal(store.currentConvId, 'valid')
   } finally {
-    oldBranches.resolve(json({ branches: [mainBranch] }))
     oldHistory.resolve(json(history('removed-history')))
     await setImmediate()
   }
@@ -143,9 +95,8 @@ test('rapid workspace switching ignores late list and history preloads from the 
     const url = String(input)
     if (url === '/api/conversations?projectId=project-a') return oldList.promise
     if (url === '/api/conversations?projectId=project-b') return json({ conversations: [conversation('b', 'project-b')] })
-    if (url.endsWith('/branches')) return json({ branches: [mainBranch] })
-    if (url.endsWith('/a/switch-branch/main')) return oldHistory.promise
-    if (url.endsWith('/b/switch-branch/main')) return json(history('b-history'))
+    if (url.endsWith('/a/messages')) return oldHistory.promise
+    if (url.endsWith('/b/messages')) return json(history('b-history'))
     return auxiliaryResponse(url)
   })
   const store = useChatStore(createPinia())
@@ -168,8 +119,7 @@ test('reselecting the active conversation keeps its latest cached stream instead
   let historyRequests = 0
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
-    if (url.endsWith('/branches')) return json({ branches: [mainBranch] })
-    if (url.endsWith('/switch-branch/main')) {
+    if (url.endsWith('/messages')) {
       historyRequests++
       return json(history('original'))
     }
@@ -184,14 +134,13 @@ test('reselecting the active conversation keeps its latest cached stream instead
   assert.equal(store.messages[0]?.content, 'latest live content')
 })
 
-test('a failed speculative history request retries through the validated branch loader', async t => {
+test('a failed speculative history request is retried once', async t => {
   setupBrowser({ __global__: 'saved' })
   let historyRequests = 0
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
     if (url === '/api/conversations?projectId=') return json({ conversations: [conversation('saved')] })
-    if (url.endsWith('/branches')) return json({ branches: [mainBranch] })
-    if (url.endsWith('/switch-branch/main')) {
+    if (url.endsWith('/messages')) {
       if (++historyRequests === 1) throw new Error('temporary failure')
       return json(history('retried'))
     }
@@ -201,4 +150,40 @@ test('a failed speculative history request retries through the validated branch 
   await store.setConversationScope(null)
   assert.equal(historyRequests, 2)
   assert.equal(store.messages[0]?.id, 'retried')
+})
+
+test('the path thinking level is applied when the conversation has no saved model settings', async t => {
+  setupBrowser({})
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = String(input)
+    if (url.endsWith('/messages')) return json({ ...history('turn'), thinkingLevel: 'high' })
+    return auxiliaryResponse(url)
+  })
+  const store = useChatStore(createPinia())
+  await store.selectConversation('levels')
+  assert.equal(store.reasoningEffort, 'high')
+})
+
+test('switching a variant shows the server-selected path and exposes variants on user turns', async t => {
+  setupBrowser({})
+  const requests: Array<{ url: string; method: string; body?: string }> = []
+  const variants = { index: 0, total: 2, entryIds: ['u1', 'u1b'] }
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    const url = String(input)
+    requests.push({ url, method: init?.method || 'GET', body: init?.body ? String(init.body) : undefined })
+    if (url.endsWith('/tree/messages')) return json(history('u1', { variants }))
+    if (url.endsWith('/tree/selection')) {
+      return json({ messages: [{ id: 'u1b', role: 'user', content: 'edited', variants: { ...variants, index: 1 } }, { id: 'a1b', role: 'assistant', content: 'reply' }], thinkingLevel: null })
+    }
+    return auxiliaryResponse(url)
+  })
+  const store = useChatStore(createPinia())
+  await store.selectConversation('tree')
+  assert.deepEqual(store.messages[0]?.metadata.variants, variants)
+  await store.selectVariant('u1b')
+  const selection = requests.find(request => request.url.endsWith('/tree/selection'))
+  assert.equal(selection?.method, 'PUT')
+  assert.deepEqual(JSON.parse(selection!.body!), { entryId: 'u1b' })
+  assert.deepEqual(store.messages.map(message => message.id), ['u1b', 'a1b'])
+  assert.equal(store.messages[0]?.metadata.variants.index, 1)
 })

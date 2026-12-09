@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto'
-import { access } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { Worker } from 'node:worker_threads'
 import { createRequire } from 'node:module'
@@ -11,7 +10,6 @@ import { agentInteractionRegistry } from '../lib/agent-interaction-registry.js'
 import { chatStreamControl } from '../lib/chat-stream-control.js'
 import { streamBuffer } from '../lib/stream-buffer-singleton.js'
 import { streamingRegistry } from '../lib/streaming-registry.js'
-import { runJournalStore } from '../lib/pi-runtime/run-journal.js'
 import { ensureAgentWorkspace } from '../lib/agent-workspace.js'
 import { resolveConversationWorkspace } from '../lib/conversation-workspace.js'
 import { llamaCppServiceManager } from '../lib/model-service-manager.js'
@@ -23,8 +21,7 @@ import type {
   RuntimeToolHost,
   RuntimeWorkerMessage,
 } from '../lib/pi-runtime/protocol.js'
-import { piConversationService } from './pi-conversation.service.js'
-import { conversationService } from './conversation.service.js'
+import { piSessionStore } from './pi-session-store.js'
 
 interface RuntimeRunRecord {
   runId: string
@@ -99,7 +96,6 @@ export class PiRuntimeRegistry {
   private disposingConversations = new Set<string>()
   private acmEnabled = new Set<string>()
   private mirrors = new Map<string, PiComposerMirror>()
-  private metadataChains = new Map<string, Promise<void>>()
   private generation = 1
   private cleanupTimer: ReturnType<typeof setInterval>
 
@@ -117,12 +113,15 @@ export class PiRuntimeRegistry {
     model?: string
     thinkingLevel?: string
     thinkingEnabled?: boolean
-    retryMessageId?: string
+    replaceUserEntryId?: string
   }): AsyncGenerator<ChatEvent> {
     const llamaLease = await llamaCppServiceManager.acquire()
     try {
       const record = await this.ensure(input.key, input.model, input.thinkingLevel)
       if (record.activeRun || record.extensionRuns.size > 0) throw new Error('Runtime already has an active run')
+      // Resolve the selected path right before the run: a variant switch may
+      // have happened while this Worker was idle or before it started.
+      const leafEntryId = await piSessionStore.resolveTipEntryId(input.key.conversationId)
       if (/^\/acm(?:\s|$)/.test(input.prompt.trim()) && record.commands.some(command => command.name === 'acm')) {
         this.acmEnabled.add(runtimeKey(input.key))
       }
@@ -140,7 +139,8 @@ export class PiRuntimeRegistry {
           model: input.model,
           thinkingLevel: input.thinkingLevel,
           thinkingEnabled: input.thinkingEnabled,
-          retryMessageId: input.retryMessageId,
+          leafEntryId,
+          replaceUserEntryId: input.replaceUserEntryId,
         },
       })
       try {
@@ -166,11 +166,12 @@ export class PiRuntimeRegistry {
     try {
       const record = await this.ensure(input.key, input.model, input.thinkingLevel)
       if (record.activeRun || record.extensionRuns.size > 0) throw new Error('Runtime already has an active run')
+      const leafEntryId = await piSessionStore.resolveTipEntryId(input.key.conversationId)
       const run: RuntimeRunRecord = { runId: input.runId, queue: new AsyncEventQueue<ChatEvent>(), completed: false }
       record.activeRun = run
       record.state = 'running'
       record.lastUsedAt = Date.now()
-      this.post(record, { type: 'compact', payload: input })
+      this.post(record, { type: 'compact', payload: { ...input, leafEntryId } })
       try {
         for await (const event of run.queue) yield event
       } finally {
@@ -179,6 +180,29 @@ export class PiRuntimeRegistry {
     } finally {
       llamaLease.release()
     }
+  }
+
+  /** True while any Worker for the conversation exists or is starting. */
+  hasRuntime(conversationId: string): boolean {
+    for (const id of [...this.records.keys(), ...this.starting.keys()]) if (id.startsWith(`${conversationId}:`)) return true
+    return false
+  }
+
+  /** True while a Worker of the conversation is running a turn, an extension run or is starting. */
+  isBusy(conversationId: string): boolean {
+    for (const id of this.starting.keys()) if (id.startsWith(`${conversationId}:`)) return true
+    return [...this.records.values()].some(record => record.key.conversationId === conversationId
+      && (!!record.activeRun || record.extensionRuns.size > 0 || record.state === 'running' || record.state === 'starting'))
+  }
+
+  /**
+   * Move an idle Worker to a newly selected path so its context usage and
+   * extension state follow the view. Runs re-align from the database anyway.
+   */
+  setLeaf(key: PiRuntimeKey, leafEntryId: string | null): void {
+    const record = this.records.get(runtimeKey(key))
+    if (!leafEntryId || !record || record.state !== 'idle' || record.activeRun || record.extensionRuns.size > 0) return
+    this.post(record, { type: 'set_leaf', leafEntryId })
   }
 
   async abort(key: PiRuntimeKey, runId: string): Promise<void> {
@@ -361,13 +385,11 @@ export class PiRuntimeRegistry {
       ensureAgentWorkspace(),
       resolveConversationWorkspace(key.conversationId),
     ])
-    let [sessionFile, leafEntryId] = await Promise.all([
-      piConversationService.getSessionFile(key.conversationId, key.branchId),
-      piConversationService.getLeafEntryId(key.conversationId, key.branchId),
-    ])
-    if (sessionFile) {
-      try { await access(sessionFile) } catch { sessionFile = null; leafEntryId = null }
-    }
+    // A recorded but missing session file is an error, never a silent restart
+    // from an empty session.
+    const sessionFile = await piSessionStore.resolveRuntimeSessionFile(key.conversationId)
+    const leafEntryId = sessionFile ? await piSessionStore.resolveTipEntryId(key.conversationId) : null
+    const sessionDir = await piSessionStore.ensureSessionDir(key.conversationId)
     let emitFromTool = (_event: ChatEvent) => {}
     let recordRef: RuntimeRecord | undefined
     const toolHost = await this.options.createToolHost({
@@ -427,7 +449,6 @@ export class PiRuntimeRegistry {
     })
 
     const conversation = await prisma.conversation.findUnique({ where: { id: key.conversationId }, select: { model: true, systemPrompt: true } })
-    const sessionDir = `${agentWorkspace.agentDir}/sessions`
     this.post(record, {
       type: 'init',
       payload: {
@@ -703,135 +724,23 @@ export class PiRuntimeRegistry {
     record.sessionFile = meta.sessionFile
     record.leafEntryId = meta.leafEntryId
     record.contextUsage = meta.contextUsage
-    const conversationId = meta.conversationId || record.key.conversationId
-    const branchId = meta.branchId || record.key.branchId
-    await this.withMetadataMutation(conversationId, () => piConversationService.saveSessionInfo(
-      conversationId, branchId, meta.sessionFile!, meta.leafEntryId, {},
-      { sessionId: meta.sessionId, model: meta.model, thinkingLevel: meta.thinkingLevel },
-    ))
-  }
-
-  private async withMetadataMutation<T>(conversationId: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.metadataChains.get(conversationId) || Promise.resolve()
-    let result!: T
-    const current = previous.catch(() => {}).then(async () => { result = await operation() })
-    this.metadataChains.set(conversationId, current)
-    try { await current; return result } finally { if (this.metadataChains.get(conversationId) === current) this.metadataChains.delete(conversationId) }
+    // Only the file path is recorded. The active path is derived from the file
+    // itself (newest event wins), so appends need no database write.
+    await piSessionStore.recordSessionFile(record.key.conversationId, meta.sessionFile)
   }
 
   private async handleControl(record: RuntimeRecord, operation: string, payload: any): Promise<unknown> {
-    if (operation === 'allocate_branch') {
-      return { branchId: `extension-${Date.now()}-${randomUUID().slice(0, 8)}`, parentBranchId: record.key.branchId, forkEntryId: payload?.entryId || null }
-    }
-    if (operation === 'finalize_branch') {
-      const meta = payload?.metadata as RuntimeMetadata
-      if (!meta?.sessionFile) throw new Error('Fork did not create a Session file')
-      const oldKey = { ...record.key }
-      const nextKey = payload.key as PiRuntimeKey
-      await this.withMetadataMutation(nextKey.conversationId, () => piConversationService.saveSessionInfo(nextKey.conversationId, nextKey.branchId, meta.sessionFile!, meta.leafEntryId, {
-        parentBranchId: payload.allocation?.parentBranchId || oldKey.branchId,
-        forkMessageId: payload.allocation?.forkEntryId || null,
-        forkParentEntryId: payload.allocation?.forkEntryId || null,
-      }))
-      this.rekey(record, nextKey)
-      const activeStream = streamingRegistry.get(nextKey.conversationId)
-      if (activeStream && record.activeRun?.runId === activeStream.messageId) {
-        streamingRegistry.update(nextKey.conversationId, activeStream.messageId, { branchId: nextKey.branchId, sessionFile: meta.sessionFile })
-        streamBuffer.updateContext(activeStream.messageId, nextKey.conversationId, nextKey.branchId)
-      }
-      return { ok: true }
-    }
-    if (operation === 'allocate_new_conversation') {
-      const source = await prisma.conversation.findUnique({ where: { id: record.key.conversationId }, select: { projectId: true } })
-      const conversation = await conversationService.create({ id: randomUUID(), title: '新对话', projectId: source?.projectId || undefined })
-      return { conversationId: conversation.id, branchId: 'main' }
-    }
-    if (operation === 'discard_new_conversation') {
-      const conversationId = String(payload?.conversationId || '')
-      if (conversationId) await prisma.conversation.delete({ where: { id: conversationId } }).catch(() => {})
-      return { ok: true }
-    }
-    if (operation === 'finalize_new_session') {
-      const meta = payload?.metadata as RuntimeMetadata
-      const nextKey = payload.key as PiRuntimeKey
-      if (!meta?.sessionFile) throw new Error('New Session did not create a Session file')
-      const nextWorkspace = await resolveConversationWorkspace(nextKey.conversationId)
-      if (nextWorkspace.cwd !== record.cwd) throw new Error('Cannot move a live Runtime across workspace roots')
-      await prisma.conversation.update({ where: { id: nextKey.conversationId }, data: { model: meta.model || undefined, updatedAt: new Date() } })
-      try {
-        await this.withMetadataMutation(nextKey.conversationId, () => piConversationService.saveSessionInfo(nextKey.conversationId, nextKey.branchId, meta.sessionFile!, meta.leafEntryId))
-      } catch (err) {
-        await prisma.conversation.delete({ where: { id: nextKey.conversationId } }).catch(() => {})
-        throw err
-      }
-      const previousKey = payload.previousKey as PiRuntimeKey
-      const runId = record.activeRun?.runId
-      this.rekey(record, nextKey)
-      if (runId && streamingRegistry.transfer(previousKey.conversationId, nextKey.conversationId, runId, { branchId: nextKey.branchId, sessionFile: meta.sessionFile })) {
-        streamBuffer.updateContext(runId, nextKey.conversationId, nextKey.branchId)
-        await runJournalStore.move(previousKey.conversationId, nextKey.conversationId, runId)
-      }
-      return { ok: true }
-    }
     if (operation === 'navigate_tree') {
       const meta = payload?.metadata as RuntimeMetadata
-      if (meta?.sessionFile) await this.saveMetadata(record, meta)
-      return { ok: true }
-    }
-    if (operation === 'validate_session') {
-      const sessionPath = String(payload?.sessionPath || '')
-      const conversations = await prisma.conversation.findMany({ select: { id: true, metadata: true } })
-      for (const conversation of conversations) {
-        const sessions = (conversation.metadata as any)?.pi?.sessions || {}
-        for (const [branchId, info] of Object.entries(sessions) as Array<[string, any]>) {
-          if (info?.sessionFile === sessionPath) {
-            const targetWorkspace = await resolveConversationWorkspace(conversation.id)
-            if (targetWorkspace.cwd !== record.cwd) return null
-            const targetKey = { conversationId: conversation.id, branchId }
-            const targetRuntime = this.records.get(runtimeKey(targetKey))
-            if (targetRuntime && targetRuntime !== record) {
-              if (targetRuntime.state !== 'idle' || targetRuntime.activeRun) return null
-              await this.disposeRecord(targetRuntime, 'session_switch_target')
-            }
-            return targetKey
-          }
-        }
-      }
-      return null
-    }
-    if (operation === 'session_switched') {
-      const meta = payload?.metadata as RuntimeMetadata
-      const nextKey = payload.key as PiRuntimeKey
-      if (!meta?.sessionFile) throw new Error('Switched Session has no file')
-      const nextWorkspace = await resolveConversationWorkspace(nextKey.conversationId)
-      if (nextWorkspace.cwd !== record.cwd) throw new Error('Cannot switch a live Runtime across workspace roots')
-      await this.withMetadataMutation(nextKey.conversationId, () => piConversationService.saveSessionInfo(nextKey.conversationId, nextKey.branchId, meta.sessionFile!, meta.leafEntryId))
-      const previousKey = payload.previousKey as PiRuntimeKey
-      const runId = record.activeRun?.runId
-      this.rekey(record, nextKey)
-      if (runId && previousKey.conversationId !== nextKey.conversationId && streamingRegistry.transfer(previousKey.conversationId, nextKey.conversationId, runId, { branchId: nextKey.branchId, sessionFile: meta.sessionFile })) {
-        streamBuffer.updateContext(runId, nextKey.conversationId, nextKey.branchId)
-        await runJournalStore.move(previousKey.conversationId, nextKey.conversationId, runId)
-      } else if (runId && previousKey.conversationId === nextKey.conversationId) {
-        streamingRegistry.update(nextKey.conversationId, runId, { branchId: nextKey.branchId, sessionFile: meta.sessionFile })
-        streamBuffer.updateContext(runId, nextKey.conversationId, nextKey.branchId)
+      if (meta?.sessionFile) {
+        await this.saveMetadata(record, meta)
+        // Tree navigation without a summary appends nothing; record it as an
+        // explicit selection so readers and later Runtimes follow it.
+        await piSessionStore.setSelection(record.key.conversationId, meta.leafEntryId || null)
       }
       return { ok: true }
     }
     throw new Error(`Unsupported Runtime control operation: ${operation}`)
-  }
-
-  private rekey(record: RuntimeRecord, nextKey: PiRuntimeKey): void {
-    const oldId = runtimeKey(record.key)
-    const newId = runtimeKey(nextKey)
-    if (oldId !== newId) {
-      if (this.records.get(oldId) === record) this.records.delete(oldId)
-      const collision = this.records.get(newId)
-      if (collision && collision !== record) throw new Error(`Runtime already exists for ${newId}`)
-      if (this.acmEnabled.delete(oldId)) this.acmEnabled.add(newId)
-      record.key = { ...nextKey }
-      this.records.set(newId, record)
-    }
   }
 
   private requestWorker(record: RuntimeRecord, createMessage: (requestId: string) => RuntimeHostMessage): Promise<unknown> {

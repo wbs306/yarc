@@ -145,6 +145,20 @@ const requestHost = <T>(
   })
 }
 
+const UNSUPPORTED_SESSION_FILE_COMMAND = 'YARC 对话只使用一个 Pi 会话文件，不支持新建、分叉或切换会话文件；请编辑消息或使用 /tree 在同一会话内分支'
+
+/**
+ * Move the in-memory leaf to the host-resolved tip. navigateTree() treats a
+ * user/custom message as "edit this prompt" and lands on its parent, which is
+ * also what a new prompt below a dangling user turn should do.
+ */
+const alignLeaf = async (leafEntryId?: string | null) => {
+  const manager = session?.sessionManager
+  if (!leafEntryId || !manager?.getEntry?.(leafEntryId) || manager.getLeafId?.() === leafEntryId) return
+  const navigation = await session.navigateTree(leafEntryId, { summarize: false })
+  if (navigation.cancelled) throw new Error('Session path alignment was cancelled')
+}
+
 const metadata = (): RuntimeMetadata => {
   const usage = session?.getContextUsage?.()
   const contextWindow = Number(usage?.contextWindow ?? session?.model?.contextWindow ?? 0)
@@ -695,68 +709,11 @@ const bindSession = async () => {
     mode: 'rpc',
     commandContextActions: {
       waitForIdle: () => waitForCommandIdle(),
-      newSession: async (options: any) => {
-        const allocation = await requestHost<any>({ type: 'control_request', operation: 'allocate_new_conversation', payload: {} })
-        const previousKey = key!
-        const previousSessionFile = session.sessionFile
-        const nextKey = { conversationId: allocation.conversationId, branchId: allocation.branchId || 'main' }
-        // Runtime replacement binds extensions before newSession() resolves.
-        // Set the destination key first so session_start/withSession handlers
-        // receive a context attached to the new YARC Conversation.
-        key = nextKey
-        let result: { cancelled: boolean }
-        try {
-          result = await runtime.newSession(options)
-        } catch (err) {
-          key = previousKey
-          await requestHost({ type: 'control_request', operation: 'discard_new_conversation', payload: { conversationId: nextKey.conversationId } }).catch(() => {})
-          throw err
-        }
-        if (result.cancelled) {
-          key = previousKey
-          await requestHost({ type: 'control_request', operation: 'discard_new_conversation', payload: { conversationId: nextKey.conversationId } })
-          return result
-        }
-        try {
-          await requestHost({ type: 'control_request', operation: 'finalize_new_session', payload: { allocation, previousKey, key: nextKey, metadata: metadata() } })
-        } catch (err) {
-          key = previousKey
-          if (previousSessionFile) await runtime.switchSession(previousSessionFile).catch(() => {})
-          await requestHost({ type: 'control_request', operation: 'discard_new_conversation', payload: { conversationId: nextKey.conversationId } }).catch(() => {})
-          throw err
-        }
-        emit({ type: 'runtime_branch_changed', conversationId: nextKey.conversationId, previousConversationId: previousKey.conversationId, previousBranchId: previousKey.branchId, branchId: nextKey.branchId, sessionFile: session.sessionFile, leafEntryId: session.sessionManager?.getLeafId?.() || null })
-        emitMetadata()
-        return result
-      },
-      fork: async (entryId: string, options: any) => {
-        const allocation = await requestHost<any>({ type: 'control_request', operation: 'allocate_branch', payload: { entryId, position: options?.position || 'before' } })
-        const previousKey = key!
-        const previousSessionFile = session.sessionFile
-        const nextKey = { conversationId: previousKey.conversationId, branchId: allocation.branchId }
-        key = nextKey
-        let result: { cancelled: boolean; selectedText?: string }
-        try {
-          result = await runtime.fork(entryId, options)
-        } catch (err) {
-          key = previousKey
-          throw err
-        }
-        if (result.cancelled) {
-          key = previousKey
-          return { cancelled: true }
-        }
-        try {
-          await requestHost({ type: 'control_request', operation: 'finalize_branch', payload: { allocation, previousKey, key: nextKey, metadata: metadata() } })
-        } catch (err) {
-          key = previousKey
-          if (previousSessionFile) await runtime.switchSession(previousSessionFile).catch(() => {})
-          throw err
-        }
-        emit({ type: 'runtime_branch_changed', conversationId: nextKey.conversationId, previousBranchId: previousKey.branchId, branchId: nextKey.branchId, sessionFile: session.sessionFile, leafEntryId: session.sessionManager?.getLeafId?.() || null })
-        emitMetadata()
-        return { cancelled: false }
-      },
+      // A YARC conversation owns exactly one Pi session file; branches live
+      // inside it (message edits, retries, /tree). Commands that would create
+      // or swap session files are not supported.
+      newSession: async () => { throw new Error(UNSUPPORTED_SESSION_FILE_COMMAND) },
+      fork: async () => { throw new Error(UNSUPPORTED_SESSION_FILE_COMMAND) },
       navigateTree: async (targetId: string, options: any) => {
         const previousLeafId = session.sessionManager?.getLeafId?.() || null
         const result = await session.navigateTree(targetId, options)
@@ -771,35 +728,7 @@ const bindSession = async () => {
         }
         return { cancelled: result.cancelled }
       },
-      switchSession: async (sessionPath: string, options: any) => {
-        const target = await requestHost<any>({ type: 'control_request', operation: 'validate_session', payload: { sessionPath } })
-        if (!target?.conversationId || !target?.branchId) return { cancelled: true }
-        const previousKey = key!
-        const previousSessionFile = session.sessionFile
-        const nextKey = { conversationId: target.conversationId, branchId: target.branchId }
-        key = nextKey
-        let result: { cancelled: boolean }
-        try {
-          result = await runtime.switchSession(sessionPath, options)
-        } catch (err) {
-          key = previousKey
-          throw err
-        }
-        if (result.cancelled) {
-          key = previousKey
-          return result
-        }
-        try {
-          await requestHost({ type: 'control_request', operation: 'session_switched', payload: { previousKey, key: nextKey, metadata: metadata() } })
-        } catch (err) {
-          key = previousKey
-          if (previousSessionFile) await runtime.switchSession(previousSessionFile).catch(() => {})
-          throw err
-        }
-        emit({ type: 'runtime_branch_changed', conversationId: nextKey.conversationId, previousConversationId: previousKey.conversationId, previousBranchId: previousKey.branchId, branchId: nextKey.branchId, sessionFile: session.sessionFile, leafEntryId: session.sessionManager?.getLeafId?.() || null })
-        emitMetadata()
-        return result
-      },
+      switchSession: async () => { throw new Error(UNSUPPORTED_SESSION_FILE_COMMAND) },
       reload: async () => {
         resetWorkingUi()
         closeAllSurfaces('reload')
@@ -1108,14 +1037,17 @@ const runPrompt = async (payload: Extract<RuntimeHostMessage, { type: 'prompt' }
   beginRun(payload.runId, payload.assistantMessageId, payload.userMessageId)
   if (/^\/acm(?:\s|$)/.test(payload.prompt.trim())) acmEnabled = true
   let initialLeafId = session?.sessionManager?.getLeafId?.() || null
-  let retryNavigationComplete = !payload.retryMessageId
+  let navigationComplete = false
   try {
-    if (payload.retryMessageId) {
-      const navigation = await session.navigateTree(payload.retryMessageId, { summarize: false })
-      if (navigation.cancelled) throw new Error('Failed-turn retry was cancelled')
-      retryNavigationComplete = true
-      initialLeafId = session?.sessionManager?.getLeafId?.() || null
+    if (!payload.replaceUserEntryId) await alignLeaf(payload.leafEntryId)
+    else {
+      // Edit or failed-turn retry: re-prompt from the user turn's parent so the
+      // new turn becomes its sibling inside the same session file.
+      const navigation = await session.navigateTree(payload.replaceUserEntryId, { summarize: false })
+      if (navigation.cancelled) throw new Error('Replacing the user turn was cancelled')
     }
+    navigationComplete = true
+    initialLeafId = session?.sessionManager?.getLeafId?.() || null
     await configureSession(payload)
     emit({
       type: 'session_state',
@@ -1141,7 +1073,7 @@ const runPrompt = async (payload: Extract<RuntimeHostMessage, { type: 'prompt' }
     markFailedIfBusy()
     flushDeferredAssistantAborts()
     const message = (err as Error).message || 'Pi runtime failed'
-    if (retryNavigationComplete) {
+    if (navigationComplete) {
       try {
         persistFailedPromptIfMissing(session.sessionManager, initialLeafId, payload.prompt, message, session.model)
         durability.commit(session.sessionFile)
@@ -1161,6 +1093,7 @@ const runPrompt = async (payload: Extract<RuntimeHostMessage, { type: 'prompt' }
 const runCompact = async (payload: Extract<RuntimeHostMessage, { type: 'compact' }>['payload']) => {
   beginRun(payload.runId, payload.assistantMessageId)
   try {
+    await alignLeaf(payload.leafEntryId)
     await configureSession(payload)
     emit({ type: 'compaction_start', conversationId: key?.conversationId, branchId: key?.branchId })
     const result = await session.compact(payload.customInstructions)
@@ -1298,6 +1231,17 @@ parentPort.on('message', (message: RuntimeHostMessage) => {
 
     if (message.type === 'prompt') return runPrompt(message.payload)
     if (message.type === 'compact') return runCompact(message.payload)
+    if (message.type === 'set_leaf') {
+      if (activeRunId || !session.isIdle) return
+      try {
+        await alignLeaf(message.leafEntryId)
+        emitContextUsage()
+        emitMetadata()
+      } catch (err) {
+        console.warn('[PiRuntimeWorker] Failed to follow the selected path:', (err as Error).message)
+      }
+      return
+    }
     if (message.type === 'abort') {
       if (activeRunId === message.runId) {
         closeAllSurfaces('cancelled')

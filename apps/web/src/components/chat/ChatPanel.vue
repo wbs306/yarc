@@ -621,84 +621,21 @@ const convMenuOpen = ref(false)
 const renamingConvId = ref<string | null>(null)
 const renameText = ref('')
 
-// ── Fork info: which messages have branch switches ─────────────────────────
+// ── Variants: sibling versions of a user turn in the conversation tree ─────
 
-interface ForkInfo {
-  hasFork: boolean
-  children: Array<{ branchId: string; branchName: string }>
-  currentIndex: number
+interface MessageVariantsInfo { index: number; total: number; entryIds: string[] }
+
+const getVariants = (msg: any): MessageVariantsInfo | null => {
+  const variants = msg?.metadata?.variants
+  if (!variants || !Array.isArray(variants.entryIds) || variants.total < 2 || variants.index < 0) return null
+  return variants as MessageVariantsInfo
 }
 
-const getBranchById = (branchId: string | null) => branchId ? chatStore.branches.find(b => b.id === branchId) || null : null
-
-const getActiveBranchPath = (branchId: string | null) => {
-  const path = new Set<string>()
-  let cur = getBranchById(branchId)
-  while (cur) {
-    path.add(cur.id)
-    cur = getBranchById(cur.parentBranchId)
-  }
-  return path
-}
-
-const messageForkInfo = computed(() => {
-  const result = new Map<string, ForkInfo>()
-  const activePath = getActiveBranchPath(chatStore.currentBranchId)
-
-  // Build fork points: forkMessageId -> child branches (from branch structure)
-  const forkPoints = new Map<string, Array<{ branchId: string; branchName: string; parentBranchId: string | null }>>()
-  for (const b of chatStore.branches) {
-    if (b.forkMessageId) {
-      const arr = forkPoints.get(b.forkMessageId) || []
-      arr.push({ branchId: b.id, branchName: b.branchName, parentBranchId: b.parentBranchId })
-      forkPoints.set(b.forkMessageId, arr)
-    }
-  }
-
-  // Determine fork info for each message in the current view
-  for (const msg of chatStore.messages) {
-    if (msg.role !== 'user') continue
-
-    const forkAnchorId = typeof msg.metadata?.forkFromMessageId === 'string'
-      ? msg.metadata.forkFromMessageId
-      : msg.id
-    const childBranches = forkPoints.get(forkAnchorId) || []
-    if (!childBranches.length) continue
-
-    const parentBranchId = childBranches[0]?.parentBranchId || null
-    const variants: Array<{ branchId: string; branchName: string }> = [
-      ...(parentBranchId ? [{ branchId: parentBranchId, branchName: 'original' }] : []),
-      ...childBranches.map(({ branchId, branchName }) => ({ branchId, branchName })),
-    ]
-
-    let currentIndex = variants.findIndex(variant => variant.branchId === chatStore.currentBranchId)
-    if (currentIndex < 0) currentIndex = variants.findIndex((variant, index) => index > 0 && activePath.has(variant.branchId))
-    if (currentIndex < 0) currentIndex = variants.findIndex(variant => activePath.has(variant.branchId))
-    result.set(msg.id, {
-      hasFork: true,
-      children: variants,
-      currentIndex,
-    })
-  }
-
-  return result
-})
-
-const getForkInfo = (messageId: string): ForkInfo => {
-  return messageForkInfo.value.get(messageId) || { hasFork: false, children: [], currentIndex: -1 }
-}
-
-const getForkDisplayIndex = (messageId: string) => {
-  const info = getForkInfo(messageId)
-  return info.currentIndex >= 0 ? info.currentIndex + 1 : 1
-}
-
-const switchToBranch = (messageId: string, direction: number) => {
-  const info = getForkInfo(messageId)
-  const baseIndex = info.currentIndex >= 0 ? info.currentIndex : 0
-  const nextIdx = baseIndex + direction
-  if (nextIdx < 0 || nextIdx >= info.children.length) return
-  void chatStore.switchBranch(info.children[nextIdx].branchId)
+const switchVariant = (msg: any, direction: number) => {
+  const variants = getVariants(msg)
+  if (!variants || chatStore.isStreaming) return
+  const next = variants.entryIds[variants.index + direction]
+  if (next) void chatStore.selectVariant(next)
 }
 
 // ── Scroll ─────────────────────────────────────────────────────────────────
@@ -927,17 +864,12 @@ const send = async () => {
   historyDraftSelection.value = null
   autoScroll.value = true
   const editMessageId = editingMessageId.value || undefined
-  const editingMsg = editMessageId ? chatStore.messages.find(m => m.id === editMessageId) : null
-  const editForkMessageId = typeof editingMsg?.metadata?.forkFromMessageId === 'string'
-    ? editingMsg.metadata.forkFromMessageId
-    : editMessageId
   inputText.value = ''
   editingMessageId.value = ''
   // Reset textarea height
   if (textareaRef.value) textareaRef.value.style.height = 'auto'
   const sendPromise = chatStore.sendMessage(text, {
     editMessageId,
-    editForkMessageId,
     currentResource: referencesCurrent ? props.currentResource || undefined : undefined,
   })
   await nextTick()
@@ -1689,10 +1621,10 @@ const contextUsageTitle = computed(() => {
 
         <!-- User actions: branch switcher (left) + copy & edit (right) -->
         <div v-if="msg.role === 'user'" class="msg-actions">
-          <div v-if="!msg.metadata?.pending && getForkInfo(msg.id).hasFork" class="branch-switcher">
-            <button @click="switchToBranch(msg.id, -1)" :disabled="getForkDisplayIndex(msg.id) <= 1">‹</button>
-            <span>{{ getForkDisplayIndex(msg.id) }}/{{ getForkInfo(msg.id).children.length }}</span>
-            <button @click="switchToBranch(msg.id, 1)" :disabled="getForkDisplayIndex(msg.id) >= getForkInfo(msg.id).children.length">›</button>
+          <div v-if="!msg.metadata?.pending && getVariants(msg)" class="branch-switcher" title="这条消息的其他版本（编辑或重试产生）">
+            <button @click="switchVariant(msg, -1)" :disabled="chatStore.isStreaming || getVariants(msg)!.index <= 0">‹</button>
+            <span>{{ getVariants(msg)!.index + 1 }}/{{ getVariants(msg)!.total }}</span>
+            <button @click="switchVariant(msg, 1)" :disabled="chatStore.isStreaming || getVariants(msg)!.index >= getVariants(msg)!.total - 1">›</button>
           </div>
           <span class="msg-actions-right">
             <button class="msg-action-btn" @click="copyMessage(msg)" title="复制">

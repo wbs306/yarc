@@ -1,26 +1,15 @@
-import type { SessionManager, SessionEntry } from '@earendil-works/pi-coding-agent'
+import type { SessionManager } from '@earendil-works/pi-coding-agent'
 
 /**
  * SessionManager reconstructs a file's leaf from its last physical JSONL entry.
- * YARC also persists the active leaf because tree navigation can leave a valid
- * active branch behind later off-path entries in the same append-only file.
+ * A conversation's active path is resolved by PiSessionStore (newest event or
+ * explicit selection), so a Runtime Worker restores that tip on startup.
  */
 export const restoreSessionLeaf = (
   sessionManager: SessionManager,
   leafEntryId: string | null | undefined,
 ): boolean => {
-  // A null/missing leaf is common for legacy or not-yet-flushed sessions.
-  // Keep SessionManager's physical-leaf fallback instead of hiding history.
   if (!leafEntryId || !sessionManager.getEntry(leafEntryId)) return false
   sessionManager.branch(leafEntryId)
   return true
-}
-
-/** Return the active branch using the persisted leaf, with legacy fallback. */
-export const getSessionBranch = (
-  sessionManager: SessionManager,
-  leafEntryId: string | null | undefined,
-): SessionEntry[] => {
-  if (leafEntryId && sessionManager.getEntry(leafEntryId)) return sessionManager.getBranch(leafEntryId)
-  return sessionManager.getBranch()
 }

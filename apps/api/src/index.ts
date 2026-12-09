@@ -68,6 +68,7 @@ import { chatService } from './services/chat.service.js'
 import { piService } from './services/pi.service.js'
 import { conversationService } from './services/conversation.service.js'
 import { piConversationService } from './services/pi-conversation.service.js'
+import { CONVERSATION_SESSION_KEY, piSessionStore } from './services/pi-session-store.js'
 import { recoverJobs } from './services/job-queue.service.js'
 import { streamingRegistry } from './lib/streaming-registry.js'
 import { ensureAgentWorkspace } from './lib/agent-workspace.js'
@@ -367,15 +368,12 @@ app.get(
             }
 
             streamMsgId = randomUUID()
-            streamingRegistry.register(conversationId, streamMsgId, data.branchId || 'main', '')
+            const branchId = CONVERSATION_SESSION_KEY
+            streamingRegistry.register(conversationId, streamMsgId, branchId, '')
 
-            const prepared = await chatService.handleEditBranch(conversationId, data) as any
-            const branchId = prepared?.branchId || data.branchId || 'main'
-            data.branchId = branchId
-
-            const isEditBranch = Boolean(data.editMessageId)
-            const isRetry = Boolean(data.retryMessageId)
-            const conversationTitle = !isEditBranch && !isRetry && typeof data.content === 'string'
+            const prepared = await chatService.prepareTurn(conversationId, data)
+            const isReplacement = Boolean(prepared.replaceUserEntryId)
+            const conversationTitle = !isReplacement && typeof data.content === 'string'
               ? await conversationService.updateDefaultTitleFromMessage(conversationId, data.content).catch(() => null)
               : null
             const pendingUserMessage = {
@@ -388,16 +386,15 @@ app.get(
               metadata: {
                 pending: true,
                 context: data.context || null,
-                ...(isEditBranch ? { forkFromMessageId: data.editForkMessageId || data.editMessageId || null } : {}),
-                ...(isRetry ? { retryFromMessageId: data.retryMessageId } : {}),
+                // The client replaces this displayed turn (and everything after
+                // it) with the pending message; the old turn stays a variant.
+                ...(isReplacement ? { replacesMessageId: prepared.replaceUserEntryId } : {}),
               },
               createdAt: new Date().toISOString(),
             }
-            const [sessionFile, storedLeafId] = await Promise.all([
-              piConversationService.getSessionFile(conversationId, branchId),
-              piConversationService.getLeafEntryId(conversationId, branchId),
-            ])
-            const initialLeafId = isRetry ? prepared.piParentEntryId : storedLeafId
+            const sessionView = await piSessionStore.read(conversationId).catch(() => null)
+            const sessionFile = sessionView?.sessionFile || null
+            const initialLeafId = isReplacement ? prepared.replaceParentEntryId : sessionView?.tipId ?? null
             await streamBuffer.start(streamMsgId, conversationId, branchId, pendingUserMessage, {
               source: 'user', initialLeafId, sessionFile: sessionFile || undefined,
             })
@@ -406,17 +403,7 @@ app.get(
             data.userMessageId = pendingUserMessage.id
             data.assistantMessageId = streamMsgId
 
-            if (isEditBranch) {
-              let branchInfo: unknown = undefined
-              try {
-                const fullMessages = await piConversationService.getBranchMessages(conversationId, branchId)
-                branchInfo = (await piConversationService.listBranches(conversationId)).find(b => b.id === branchId)
-                safeSend({ type: 'branch_messages', branchId, messages: fullMessages })
-              } catch {}
-              safeSend({ type: 'stream_start', messageId: streamMsgId, branchId, branch: branchInfo, userMessage: pendingUserMessage })
-            } else {
-              safeSend({ type: 'stream_start', messageId: streamMsgId, branchId, userMessage: pendingUserMessage, conversationTitle })
-            }
+            safeSend({ type: 'stream_start', messageId: streamMsgId, branchId, userMessage: pendingUserMessage, conversationTitle })
 
             unsubscribeAttachedStream?.()
             unsubscribeAttachedStream = streamBuffer.subscribe(streamMsgId, event => {
@@ -587,7 +574,7 @@ const setupChatBridge = () => {
     },
     createConversation: async (paperId?: string) => conversationService.create({ paperId, title: '新对话' }),
     listConversations: async () => conversationService.list(),
-    getMessages: async (conversationId: string, branchId?: string) => piConversationService.getMessagesForContext(conversationId, branchId),
+    getMessages: async (conversationId: string) => (await piConversationService.getMessages(conversationId)).filter(message => !message.isError || message.content),
     sendMessage: async function* (content: string, conversationId: string, options?: { model?: string; reasoningEffort?: string; thinkingEnabled?: boolean }) {
       const request: ChatRequest = { type: 'chat', content } as ChatRequest
       if (options?.model) (request as any).model = options.model
@@ -596,8 +583,7 @@ const setupChatBridge = () => {
       else if (options?.reasoningEffort === 'off') (request as any).thinking_enabled = false
       for await (const event of chatService.processMessage(conversationId, request)) yield event
     },
-    listBranches: async (conversationId: string) => piConversationService.listBranches(conversationId),
-    getSessionFile: async (conversationId: string, branchId: string) => piConversationService.getSessionFile(conversationId, branchId),
+    getSessionFile: async (conversationId: string) => (await piSessionStore.getRef(conversationId))?.sessionFile || null,
     updateTitle: async (conversationId: string, title: string) => conversationService.updateTitle(conversationId, title),
     getConversation: async (conversationId: string) => conversationService.getById(conversationId),
   }
@@ -637,6 +623,12 @@ const server = serve(
     projectWorkspaceWatcherService.start().catch((err) => {
       console.warn('[Startup] Project workspace watcher failed to start:', err)
     })
+
+    piSessionStore.countUnmigratedConversations()
+      .then((count) => {
+        if (count > 0) console.warn(`[Startup] ${count} conversation(s) still use legacy per-branch Pi sessions and show no history. Stop the API and run: pnpm --filter @yarc/api migrate:pi-sessions -- --apply`)
+      })
+      .catch(() => {})
 
     ensureAgentWorkspaceFromDb()
       .then(() => piService.recoverRuntimeJournals())

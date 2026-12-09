@@ -90,9 +90,8 @@ const mockNotificationConversation = (t: TestContext, probe: () => object) => {
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
     if (url.endsWith('/model-settings')) return json({ model: 'provider/a', modelSettings: { model: 'provider/a', reasoningEffort: 'off' } })
-    if (url.endsWith('/branches')) return json({ branches: [{ id: 'main', branchName: 'main' }] })
-    if (url.includes('/switch-branch/')) return json({ messages: [] })
-    if (url.includes('/context-usage?')) return json({ contextUsage: null })
+    if (url.endsWith('/messages')) return json({ messages: [] })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
     if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
     if (url.endsWith('/streaming-message')) return json(probe())
     if (url.endsWith('/stop')) return json({ ok: true })
@@ -200,12 +199,9 @@ test('reconnect hydrates buffered text immediately and subscribes after the repl
 
   t.mock.method(globalThis, 'fetch', async (input) => {
     const url = String(input)
-    if (url === '/api/conversations/conversation-a/branches') {
-      return json({ branches: [{ id: 'branch-a', branchName: 'main', parentBranchId: null, forkMessageId: null }] })
-    }
-    if (url === '/api/conversations/conversation-a/switch-branch/branch-a') return json({ messages: [] })
-    if (url === '/api/conversations/conversation-a/context-usage?branchId=branch-a') return json({ contextUsage: null })
-    if (url === '/api/agent-interactions/runtime/conversation-a?branchId=branch-a') {
+    if (url === '/api/conversations/conversation-a/messages') return json({ messages: [] })
+    if (url === '/api/conversations/conversation-a/context-usage') return json({ contextUsage: null })
+    if (url === '/api/agent-interactions/runtime/conversation-a?branchId=main') {
       return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
     }
     if (url === '/api/conversations/conversation-a/streaming-message') {
@@ -213,7 +209,7 @@ test('reconnect hydrates buffered text immediately and subscribes after the repl
         message: {
           id: 'stream-a',
           conversationId: 'conversation-a',
-          branchId: 'branch-a',
+          branchId: 'main',
           role: 'assistant',
           content: '',
           toolCalls: null,
@@ -254,12 +250,9 @@ test('reconnect keeps tool execution on the assistant entry mapped before the to
 
   t.mock.method(globalThis, 'fetch', async (input) => {
     const url = String(input)
-    if (url === '/api/conversations/conversation-a/branches') {
-      return json({ branches: [{ id: 'branch-a', branchName: 'main', parentBranchId: null, forkMessageId: null }] })
-    }
-    if (url === '/api/conversations/conversation-a/switch-branch/branch-a') return json({ messages: [] })
-    if (url === '/api/conversations/conversation-a/context-usage?branchId=branch-a') return json({ contextUsage: null })
-    if (url === '/api/agent-interactions/runtime/conversation-a?branchId=branch-a') {
+    if (url === '/api/conversations/conversation-a/messages') return json({ messages: [] })
+    if (url === '/api/conversations/conversation-a/context-usage') return json({ contextUsage: null })
+    if (url === '/api/agent-interactions/runtime/conversation-a?branchId=main') {
       return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
     }
     if (url === '/api/conversations/conversation-a/streaming-message') {
@@ -267,7 +260,7 @@ test('reconnect keeps tool execution on the assistant entry mapped before the to
         message: {
           id: 'stream-a',
           conversationId: 'conversation-a',
-          branchId: 'branch-a',
+          branchId: 'main',
           role: 'assistant',
           content: '',
           toolCalls: null,
@@ -308,24 +301,21 @@ test('reconnect replay skips old notifications but live notifications still show
 
   const notification = (requestId: string, sequence: number) => ({
     type: 'agent_interaction_request', requestId, kind: 'notification', title: 'Agent 通知', message: requestId,
-    payload: { message: requestId, notifyType: 'info' }, conversationId: 'conversation-a', branchId: 'branch-a',
+    payload: { message: requestId, notifyType: 'info' }, conversationId: 'conversation-a', branchId: 'main',
     streamMessageId: 'stream-a', createdAt: '2026-01-01T00:00:00.000Z', assistantMessageId: 'stream-a', eventSequence: sequence,
   })
 
   t.mock.method(globalThis, 'fetch', async (input) => {
     const url = String(input)
-    if (url === '/api/conversations/conversation-a/branches') {
-      return json({ branches: [{ id: 'branch-a', branchName: 'main', parentBranchId: null, forkMessageId: null }] })
-    }
-    if (url === '/api/conversations/conversation-a/switch-branch/branch-a') return json({ messages: [] })
-    if (url === '/api/conversations/conversation-a/context-usage?branchId=branch-a') return json({ contextUsage: null })
-    if (url === '/api/agent-interactions/runtime/conversation-a?branchId=branch-a') {
+    if (url === '/api/conversations/conversation-a/messages') return json({ messages: [] })
+    if (url === '/api/conversations/conversation-a/context-usage') return json({ contextUsage: null })
+    if (url === '/api/agent-interactions/runtime/conversation-a?branchId=main') {
       return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
     }
     if (url === '/api/conversations/conversation-a/streaming-message') {
       return json({
         message: {
-          id: 'stream-a', conversationId: 'conversation-a', branchId: 'branch-a', role: 'assistant',
+          id: 'stream-a', conversationId: 'conversation-a', branchId: 'main', role: 'assistant',
           content: '', toolCalls: null, metadata: { pending: true }, createdAt: '2026-01-01T00:00:00.000Z',
         },
         events: [
@@ -370,9 +360,8 @@ test('switching conversations restores their model and reasoning preferences acr
       const settings = server.get(id)!
       return json({ model: settings.model, modelSettings: settings })
     }
-    if (url.endsWith('/branches')) return json({ branches: [{ id: 'main', branchName: 'main', parentBranchId: null, forkMessageId: null, thinkingLevel: 'medium' }] })
-    if (url.includes('/switch-branch/')) return json({ messages: [] })
-    if (url.includes('/context-usage?')) return json({ contextUsage: null })
+    if (url.endsWith('/messages')) return json({ messages: [] })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
     if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'idle', surfaces: [], uiEvents: [] } })
     if (url.endsWith('/streaming-message')) return json({ message: null })
     throw new Error(`Unexpected API call: ${url}`)
@@ -411,9 +400,8 @@ test('a model-settings load failure prevents sending with another conversation�
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
     if (url.endsWith('/model-settings')) return new Response(JSON.stringify({ error: { message: 'unavailable' } }), { status: 503 })
-    if (url.endsWith('/branches')) return json({ branches: [{ id: 'main', branchName: 'main', parentBranchId: null, forkMessageId: null }] })
-    if (url.includes('/switch-branch/')) return json({ messages: [] })
-    if (url.includes('/context-usage?')) return json({ contextUsage: null })
+    if (url.endsWith('/messages')) return json({ messages: [] })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
     if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'idle', surfaces: [], uiEvents: [] } })
     if (url.endsWith('/streaming-message')) return json({ message: null })
     throw new Error(`Unexpected API call: ${url}`)
@@ -432,13 +420,12 @@ test('reconnect after context_compact does not append the abandoned pre-compact 
   t.mock.method(globalThis, 'fetch', async input => {
     const url = String(input)
     if (url.endsWith('/model-settings')) return json({ model: null, modelSettings: null })
-    if (url.endsWith('/branches')) return json({ branches: [{ id: 'main', branchName: 'main' }] })
-    if (url.includes('/switch-branch/')) return json({ messages: [
+    if (url.endsWith('/messages')) return json({ messages: [
       { id: 'prefix', role: 'user', content: 'Earlier question' },
       { id: 'summary', role: 'system', isBranchSummary: true, branchSummary: 'Handoff' },
       { id: 'after-entry', role: 'assistant', content: 'After compact' },
     ] })
-    if (url.includes('/context-usage?')) return json({ contextUsage: null })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
     if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
     if (url.endsWith('/streaming-message')) return json({
       message: { id: 'run-root', branchId: 'main', role: 'assistant' },
@@ -488,9 +475,8 @@ test('conversation history renders before slow model settings without attaching 
     const url = String(input)
     calls.push(url)
     if (url.endsWith('/model-settings')) return settings
-    if (url.endsWith('/branches')) return json({ branches: [{ id: 'main', branchName: 'main' }] })
-    if (url.includes('/switch-branch/')) return json({ messages: [{ id: 'history', role: 'user', content: 'History is ready' }] })
-    if (url.includes('/context-usage?')) return json({ contextUsage: null })
+    if (url.endsWith('/messages')) return json({ messages: [{ id: 'history', role: 'user', content: 'History is ready' }] })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
     if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'idle', surfaces: [], uiEvents: [] } })
     if (url.endsWith('/streaming-message')) return json({ message: null })
     throw new Error(`Unexpected API call: ${url}`)

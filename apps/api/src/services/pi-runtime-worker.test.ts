@@ -501,7 +501,7 @@ export default function (pi) {
   }
 })
 
-test('Runtime Worker retains its Runtime key when an extension fork fails before replacement', async () => {
+test('Runtime Worker rejects commands that would create or switch session files', async () => {
   const root = await mkdtemp(join(tmpdir(), 'yarc-pi-runtime-fork-'))
   const agentDir = join(root, 'agent')
   const sessionDir = join(agentDir, 'sessions')
@@ -512,9 +512,17 @@ test('Runtime Worker retains its Runtime key when an extension fork fails before
 export default function (pi) {
   pi.registerCommand('fork-now', {
     handler: async (_args, ctx) => {
+      const errors = []
       const entryId = ctx.sessionManager.getLeafId()
-      if (!entryId) throw new Error('missing leaf')
-      await ctx.fork(entryId, { position: 'at' })
+      for (const attempt of [
+        () => ctx.fork(entryId, { position: 'at' }),
+        () => ctx.newSession(),
+        () => ctx.switchSession('/tmp/other.jsonl'),
+      ]) {
+        try { await attempt(); errors.push('accepted') } catch (err) { errors.push(err.message) }
+      }
+      globalThis.__forkErrors = errors
+      ctx.ui.notify(JSON.stringify(errors), 'info')
     },
   })
 }
@@ -523,10 +531,13 @@ export default function (pi) {
   const worker = new Worker(new URL('../workers/pi-session.worker.ts', import.meta.url), {
     execArgv: ['--import', createRequire(import.meta.url).resolve('tsx')],
   })
+  const controlOperations: string[] = []
+  const notices: string[] = []
   worker.on('message', (message: any) => {
-    if (message.type === 'control_request' && message.operation === 'allocate_branch') {
-      worker.postMessage({ type: 'control_result', requestId: message.requestId, ok: true, result: { branchId: 'extension-fork', parentBranchId: 'main' } })
-    }
+    if (message.type === 'control_request') controlOperations.push(message.operation)
+    const event = message.type === 'event' ? message.event : null
+    if (event && typeof event.message === 'string') notices.push(event.message)
+    if (message.type === 'ui_request' && typeof message.payload?.message === 'string') notices.push(message.payload.message)
   })
 
   try {
@@ -541,10 +552,17 @@ export default function (pi) {
         tools: [],
       },
     })
-    await waitForMessage(worker, message => message.type === 'ready')
+    const ready: any = await waitForMessage(worker, message => message.type === 'ready')
     worker.postMessage({ type: 'prompt', payload: { runId: 'fork-run', prompt: '/fork-now', assistantMessageId: 'assistant-fork' } })
-    const completed: any = await waitForMessage(worker, message => message.type === 'run_complete' && message.runId === 'fork-run')
+    const completed: any = await waitForMessage(worker, message => (message.type === 'run_complete' || message.type === 'run_error') && message.runId === 'fork-run')
     assert.equal(completed.metadata.branchId, 'main')
+    assert.equal(completed.metadata.sessionFile, ready.metadata.sessionFile)
+    assert.deepEqual(controlOperations, [])
+    const reported = notices.find(notice => notice.startsWith('['))
+    assert.ok(reported, `expected the command to report rejections, got ${JSON.stringify(notices)}`)
+    const errors = JSON.parse(reported!)
+    assert.equal(errors.length, 3)
+    for (const error of errors) assert.match(error, /不支持新建、分叉或切换会话文件/)
   } finally {
     await worker.terminate()
     await rm(root, { recursive: true, force: true })

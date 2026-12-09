@@ -13,7 +13,7 @@ const setup = () => {
   Object.defineProperty(globalThis, 'window', { configurable: true, value: events })
   const store = useChatStore(createPinia())
   store.currentConvId = 'conversation-a'
-  store.currentBranchId = 'branch-a'
+  store.currentBranchId = 'main'
   const emit = (event: Record<string, unknown>) => events.dispatchEvent(new CustomEvent('yarc-pi-runtime-event', {
     detail: { conversationId: store.currentConvId, branchId: store.currentBranchId, event },
   }))
@@ -22,7 +22,7 @@ const setup = () => {
 
 const question = (requestId = 'question-a', toolCallId = 'tool-a'): AgentInteractionRequest => ({
   type: 'agent_interaction_request', requestId,
-  conversationId: 'conversation-a', branchId: 'branch-a', streamMessageId: 'message-a',
+  conversationId: 'conversation-a', branchId: 'main', streamMessageId: 'message-a',
   kind: 'questionnaire', payload: { toolCallId, questions: [] }, createdAt: '2026-01-01T00:00:00Z',
 })
 
@@ -57,7 +57,7 @@ test('hidden requests stay hidden through replay, refresh and workspace switches
   store.openInteraction('question-a')
   assert.equal(store.activeInteraction, null)
   assert.equal(store.questionnaireForTool('tool-a'), undefined)
-  store.currentBranchId = 'branch-a'
+  store.currentBranchId = 'main'
   assert.equal(store.activeInteraction, null)
   store.openInteraction('question-a')
   assert.equal(store.activeInteraction?.requestId, 'question-a')
@@ -113,7 +113,7 @@ for (const action of ['submit', 'cancel'] as const) {
     const body = JSON.parse(String(options.body))
     assert.equal(body.action, action)
     assert.equal(body.conversationId, 'conversation-a')
-    assert.equal(body.branchId, 'branch-a')
+    assert.equal(body.branchId, 'main')
     assert.equal(store.questionnaireForTool('tool-a'), undefined)
     assert.equal(store.activeInteraction, null)
   })

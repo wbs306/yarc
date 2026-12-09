@@ -258,8 +258,9 @@ GET    /api/conversations
 POST   /api/conversations
 GET    /api/conversations/:id
 DELETE /api/conversations/:id
-GET    /api/conversations/:id/branches
-POST   /api/conversations/:id/switch-branch/:branchId
+GET    /api/conversations/:id/messages
+PUT    /api/conversations/:id/selection
+GET    /api/conversations/:id/context-usage
 PUT    /api/conversations/:id/title
 GET    /api/conversations/:id/streaming-message
 POST   /api/conversations/:id/streaming-message/:messageId/stop
@@ -267,9 +268,9 @@ POST   /api/conversations/:id/streaming-message/:messageId/stop
 WS     /api/chat?conversation_id=...
 ```
 
-WebSocket 支持发送新消息、附着到仍在进行的流式消息、回放缓冲事件和停止生成。
+WebSocket 支持发送新消息（含 `editMessageId` 编辑、`retryMessageId` 重试失败轮次）、附着到仍在进行的流式消息、回放缓冲事件和停止生成。`GET /messages` 返回当前路径的消息和路径上的思考级别；用户消息如有其他版本会带 `variants: { index, total, entryIds }`。`PUT /selection { entryId }` 切换到某个版本（生成中返回 409）。
 
-刷新恢复对话时，前端利用本地保存的会话/分支 ID，将分支列表和历史消息请求与会话列表请求并行发出；只有服务器列表确认会话仍属于当前作用域、目标分支仍有效后才展示预取内容。过期偏好、请求失败和工作区切换会安全回退或丢弃预取结果，不在浏览器持久化聊天正文。普通会话切换也并行读取分支和预计的历史；模型设置和运行时初始化不阻塞已有历史的首次显示。
+刷新恢复对话时，前端利用本地保存的会话 ID，将历史消息请求与会话列表请求并行发出；只有服务器列表确认会话仍属于当前作用域后才展示预取内容。请求失败和工作区切换会安全回退或丢弃预取结果，不在浏览器持久化聊天正文，也不再在浏览器保存分支选择；模型设置和运行时初始化不阻塞已有历史的首次显示。
 
 重连时，`streaming-message` 的 `excludedMessageIds` 标记已提交但不在当前 Session 路径上的旧消息（例如 `context_compact` 切到摘要分支前的消息）。前端不再从回放中恢复这些消息，但仍推进事件游标，避免它们被追加到压缩后的内容下方。普通 Pi compaction 不改变原始会话路径，压缩前消息仍按路径顺序保留；尚未写入元数据的当前叶节点后继也不会被误排除。
 
@@ -361,9 +362,18 @@ Prisma schema 位于 `packages/db/prisma/schema.prisma`。
 | `Task` | `tasks` | 后台任务记录 |
 | `Setting` | `settings` | 系统设置 |
 
-对话历史以 **Pi SessionManager JSONL** 为唯一数据源：用户消息、助手消息、工具调用、思考过程、compaction 和分支内容都从 Pi session 文件读取。数据库不再保存 `Message`、`MessageBranch` 或 `StreamEvent` 表；`Conversation.metadata.pi.sessions` 只保存各分支对应的 session 文件路径、叶子 entry、父分支和 fork 锚点等定位信息。
+对话历史以 **Pi SessionManager JSONL** 为唯一数据源：用户消息、助手消息、工具调用、思考过程、compaction 和分支内容都从 Pi session 文件读取。数据库不再保存 `Message`、`MessageBranch` 或 `StreamEvent` 表。
 
-Web 对话的 Pi Extension 由长生命周期 Runtime Worker 承载。每个活动的 `conversationId + branchId` 拥有独立 Worker、Extension module cache、Session runtime 和 Web TUI surface；不同 conversation 可并行，同一 conversation 仍只允许一个主生成 producer。最终消息在 Pi `message_end` 后同步写入 JSONL并执行提交屏障，Worker 回收不承担消息保存。生成中的 prompt/delta 临时记录到 `data/.pi/agent/runtime-streams`，正常提交后清理，API 重启时恢复为 aborted turn。
+**一个对话 = 一个 Pi session 文件**（`services/pi-session-store.ts`）：
+
+- 文件位于 `data/.pi/agent/sessions/<conversationId>/`，路径记录在 `conversations.pi_session_file`（唯一）。Pi 在第一条消息时才创建文件，文件落盘后才记录路径；已记录但丢失的文件会报错，不会静默换成空会话；对话目录里尚未记录的文件（落盘与写库之间崩溃）会被采纳。
+- 编辑消息、重试失败轮次和 `/tree` 导航都是**同一文件内的兄弟分支**：Worker 先 `navigateTree(被替换的用户消息)` 回到其父节点再提问，不复制前缀。Pi 的 `newSession`/`fork`/`switchSession` 命令动作在 YARC 中被拒绝。
+- 「版本」切换器由服务端按树计算：用户消息按最近的位置祖先（用户/助手消息、compaction、branch_summary）分组，跳过 model/thinking 变更、label、custom 等条目；摘要之后的新轮次不会成为被丢弃路径的版本。
+- 当前路径按「最新事件为准」解析：若文件中最新条目晚于最后一次显式选择（`pi_selected_entry_id`/`pi_selected_at`，由版本切换和无摘要的树导航写入），就是该条目；否则是所选条目下最新的条目。追加消息不需要写库；Worker 每次运行前都按此规则对齐其内存叶节点。
+- 会话文件只由该对话的 Runtime Worker 写入；API 进程只读解析后的内存副本（按 path+mtime+size 缓存），/btw、上下文用量回退和子代理控制均使用内存副本。唯一例外是 Worker 不存在时补写失败轮次（启动前失败、重启恢复）。
+- 旧的「每个分支一个文件」数据用 `pnpm --filter @yarc/api migrate:pi-sessions`（默认只读预演，`-- --apply` 执行，`-- --rollback <备份目录>` 回滚）合并：按 entry ID 取并集并逐分支校验路径与显示内容一致，原文件移入 `data/.pi/agent/session-migration-backups/<时间>/`。执行前须停止 API；未迁移的对话会在启动日志中告警。
+
+Web 对话的 Pi Extension 由长生命周期 Runtime Worker 承载。每个活动对话拥有独立 Worker、Extension module cache、Session runtime 和 Web TUI surface（运行时 key 中的 `branchId` 恒为 `main`，仅为协议兼容保留）；不同 conversation 可并行，同一 conversation 仍只允许一个主生成 producer。最终消息在 Pi `message_end` 后同步写入 JSONL并执行提交屏障，Worker 回收不承担消息保存。生成中的 prompt/delta 临时记录到 `data/.pi/agent/runtime-streams`，正常提交后清理，API 重启时恢复为 aborted turn。
 
 浏览器刷新或切换对话只 detach WebSocket subscriber，后台 Runtime 和 StreamBuffer 继续生成。Pi package 安装、更新、启用、禁用或卸载后会重建空闲 Worker；正在生成的 Worker 在 settled 后重建，以清除 Extension module cache。Web 对话的模型和思考级别按 conversation 保存，不会因 `AgentSession.setModel()` 或 `setThinkingLevel()` 改写全局 `settings.json` 默认值；默认值仅由设置页显式修改。`pi-context` 的 `/acm` 启用标记会在同一 API 进程内的 Runtime 重建后自动恢复；API 完全重启后需要重新执行 `/acm`。
 

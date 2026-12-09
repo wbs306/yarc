@@ -1,9 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
-import { prisma } from '@yarc/db'
 import { config } from '../lib/config.js'
 import { withAgentWorkspaceCwd } from '../lib/agent-workspace.js'
 import { resolveConversationWorkspace } from '../lib/conversation-workspace.js'
 import { piService } from './pi.service.js'
+import { piSessionStore } from './pi-session-store.js'
 import { projectLiveFileManager } from './project-live-file.service.js'
 
 const service = piService as any
@@ -18,21 +18,7 @@ const workspaceForConversation = async (conversationId?: string) => {
   return workspace
 }
 
-const conversationIdForSessionFile = async (sessionFile?: string) => {
-  if (!sessionFile) return undefined
-  const conversations = await prisma.conversation.findMany({
-    where: { projectId: { not: null } },
-    select: { id: true, metadata: true },
-  })
-  for (const conversation of conversations) {
-    const sessions = (conversation.metadata as any)?.pi?.sessions
-    if (!sessions || typeof sessions !== 'object') continue
-    for (const info of Object.values(sessions) as any[]) {
-      if (info?.sessionFile === sessionFile) return conversation.id
-    }
-  }
-  return undefined
-}
+const conversationIdForSessionFile = (sessionFile?: string) => piSessionStore.findConversationIdBySessionFile(sessionFile)
 
 const prepareRegistry = (registry: any) => {
   if (!registry || preparedRegistries.has(registry)) return registry
@@ -135,7 +121,6 @@ export const installProjectPiContextBridge = () => {
   wrapGeneratorMethod('compactEvents', args => args[0]?.conversationId)
   wrapPromiseMethod('answerSideQuestion', args => args[0]?.conversationId)
   wrapPromiseMethod('getConversationContextUsage', args => args[0])
-  wrapPromiseMethod('forkSessionForBranch', args => args[0])
   wrapPromiseMethod('persistFailedTurn', args => args[0]?.conversationId)
 }
 

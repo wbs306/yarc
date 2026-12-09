@@ -32,21 +32,29 @@ interface StoredContext {
 }
 
 type PreparedChatRequest = ChatRequest & {
-  editForkMessageId?: string
   userMessageId?: string
   assistantMessageId?: string
   retryPrompt?: string
+  /** User entry replaced by this turn (edit or failed-turn retry). */
+  replaceUserEntryId?: string
+}
+
+export interface PreparedTurn {
+  /** User entry this turn replaces with a sibling branch, if any. */
+  replaceUserEntryId: string | null
+  /** Parent of the replaced user entry: where the new turn attaches. */
+  replaceParentEntryId: string | null
 }
 
 export class ChatService {
   /**
-   * Prepare message context for a chat request.
-   * Note: With Pi as single source, we no longer persist to PostgreSQL messages table.
-   * Pi SDK handles message persistence in JSONL.
+   * Validate and normalize a chat request before streaming. Edits and
+   * failed-turn retries both replace a user entry with a sibling branch in the
+   * conversation's single Pi session file; nothing is written here.
    */
-  async handleEditBranch(conversationId: string, request: ChatRequest) {
+  async prepareTurn(conversationId: string, request: ChatRequest): Promise<PreparedTurn> {
     const preparedRequest = request as PreparedChatRequest
-    const { model, context, editMessageId, retryMessageId } = preparedRequest
+    const { model, editMessageId, retryMessageId } = preparedRequest
 
     if (editMessageId && retryMessageId) throw new Error('A message cannot be edited and retried at the same time')
     const settings = parseConversationModelSettings({
@@ -57,31 +65,20 @@ export class ChatService {
     else if (model) await conversationService.updateModel(conversationId, model)
 
     if (editMessageId) {
-      // For edit messages, create a new branch via PiConversationService
-      const branchId = request.branchId || 'main'
-      const result = await piConversationService.createBranchFromEdit(
-        conversationId,
-        branchId,
-        editMessageId,
-        request.content,
-        context || undefined,
-        preparedRequest.editForkMessageId
-      )
-      preparedRequest.branchId = result.branchId
-      return { branchId: result.branchId, entryId: null, piParentEntryId: result.forkEntryId }
+      const edit = await piConversationService.prepareUserTurnReplacement(conversationId, editMessageId)
+      preparedRequest.replaceUserEntryId = editMessageId
+      return { replaceUserEntryId: editMessageId, replaceParentEntryId: edit.parentEntryId }
     }
 
     if (retryMessageId) {
-      const branchId = request.branchId || 'main'
-      const retry = await piConversationService.prepareFailedTurnRetry(conversationId, branchId, retryMessageId)
+      const retry = await piConversationService.prepareFailedTurnRetry(conversationId, retryMessageId)
       preparedRequest.content = retry.content
       preparedRequest.retryPrompt = retry.prompt
-      return { branchId, entryId: null, piParentEntryId: retry.parentEntryId }
+      preparedRequest.replaceUserEntryId = retryMessageId
+      return { replaceUserEntryId: retryMessageId, replaceParentEntryId: retry.parentEntryId }
     }
 
-    // For new messages, just return the branch info
-    // Pi will handle persistence when we call completeEvents
-    return { branchId: request.branchId || 'main', entryId: null, piParentEntryId: null }
+    return { replaceUserEntryId: null, replaceParentEntryId: null }
   }
 
   // Process a chat message and yield events.
@@ -91,14 +88,10 @@ export class ChatService {
     options: { persistUserMessage?: boolean; cancelledMessageId?: string } = {}
   ): AsyncGenerator<ChatEvent> {
     const preparedRequest = request as PreparedChatRequest
-    let branchId = request.branchId
 
-    if (options.persistUserMessage !== false) {
-      const prepared = await this.handleEditBranch(conversationId, request)
-      branchId = prepared.branchId
-    }
+    if (options.persistUserMessage !== false) await this.prepareTurn(conversationId, request)
 
-    const { content, model, reasoning_effort, thinking_enabled, context, retryMessageId, retryPrompt } = preparedRequest
+    const { content, model, reasoning_effort, thinking_enabled, context, replaceUserEntryId, retryPrompt } = preparedRequest
     const userMessageId = preparedRequest.userMessageId
     const assistantMessageId = preparedRequest.assistantMessageId
     let persistPreflightFailure = false
@@ -108,7 +101,6 @@ export class ChatService {
       if (compactCommand) {
         yield* piService.compactEvents({
           conversationId,
-          branchId: branchId || 'main',
           assistantMessageId,
           model,
           reasoningEffort: reasoning_effort,
@@ -138,13 +130,12 @@ export class ChatService {
       // Keep the fallback armed while entering PiService too. Its setup can
       // still throw before it obtains a SessionManager; the persistence helper
       // is idempotent when Pi already wrote part or all of the turn.
-      yield* this.callAI(userMessage, model, reasoning_effort, thinking_enabled, conversationId, branchId, userMessageId, assistantMessageId, options.cancelledMessageId, retryMessageId)
+      yield* this.callAI(userMessage, model, reasoning_effort, thinking_enabled, conversationId, userMessageId, assistantMessageId, options.cancelledMessageId, replaceUserEntryId)
     } catch (err) {
       const message = `Pi 对话调用失败：${(err as Error).message || '未知错误'}`
       if (persistPreflightFailure) {
         await piService.persistFailedTurn({
           conversationId,
-          branchId: branchId || 'main',
           prompt: failedPrompt,
           errorMessage: message,
           model,
@@ -417,11 +408,10 @@ export class ChatService {
     reasoningEffort?: string,
     thinkingEnabled?: boolean,
     conversationId?: string,
-    branchId?: string,
     userMessageId?: string,
     assistantMessageId?: string,
     cancelledMessageId?: string,
-    retryMessageId?: string
+    replaceUserEntryId?: string
   ): AsyncGenerator<ChatEvent> {
     let emittedText = false
     let emittedError = false
@@ -431,14 +421,13 @@ export class ChatService {
     // send the current user message; Pi rebuilds the rest internally.
     for await (const event of piService.completeEvents({
       conversationId,
-      branchId,
       userMessageId,
       assistantMessageId,
       model,
       prompt: userMessage,
       reasoningEffort,
       thinkingEnabled,
-      retryMessageId,
+      replaceUserEntryId,
       _cancelled: cancelledMessageId,
     })) {
       if (event.type === 'text') emittedText = true

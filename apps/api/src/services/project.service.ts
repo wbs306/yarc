@@ -126,7 +126,7 @@ export class ProjectService {
 
   async delete(id: string) {
     const { root } = await resolveProjectRoot(id)
-    const conversations = await prisma.conversation.findMany({ where: { projectId: id }, select: { id: true, metadata: true } })
+    const conversations = await prisma.conversation.findMany({ where: { projectId: id }, select: { id: true, piSessionFile: true } })
     const { piService } = await import('./pi.service.js')
     const { projectHistoryService } = await import('./project-history.service.js')
     const { projectLiveFileManager } = await import('./project-live-file.service.js')
@@ -146,7 +146,9 @@ export class ProjectService {
     await projectLiveFileManager.disposeProject(id).catch(() => undefined)
     for (const conversation of conversations) {
       await piService.disposeConversationRuntime(conversation.id, 'project_deleted').catch(() => undefined)
-      await piService.deleteSessionFiles(conversation.metadata as Record<string, unknown>).catch(() => undefined)
+      await piService.deleteConversationSessions(conversation.id, conversation.piSessionFile).catch((err) => {
+        console.warn(`[Projects] Failed to delete Pi session files of ${conversation.id}:`, (err as Error).message)
+      })
     }
 
     const verified = await resolveProjectRoot(id)

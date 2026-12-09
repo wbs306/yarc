@@ -255,6 +255,10 @@ export type AgentInteractionKind =
 
 export interface PiRuntimeKey {
   conversationId: string
+  /**
+   * Always 'main'. A conversation owns one Pi session file whose branches live
+   * inside it; the field is kept for protocol compatibility of runtime events.
+   */
   branchId: string
 }
 
@@ -354,9 +358,9 @@ export interface ChatRequest {
   reasoning_effort?: ThinkingLevel
   /** Whether the selected reasoning-capable model should emit thinking. */
   thinking_enabled?: boolean
-  branchId?: string
+  /** Re-ask this user turn with new content; the old turn stays as a sibling variant. */
   editMessageId?: string
-  /** Retry a failed user turn in-place without creating a named YARC branch. */
+  /** Retry a failed user turn; the failed attempt stays as a sibling variant. */
   retryMessageId?: string
   context?: {
     paperId?: string
@@ -405,7 +409,6 @@ export type ChatEvent =
   | { type: 'compaction_complete'; summary: string; tokensBefore: number; estimatedTokensAfter?: number; conversationId?: string; branchId?: string }
   | { type: 'branch_summary'; summary: string; entryId?: string; targetId?: string; sourceLeafId?: string; label?: string; conversationId?: string; branchId?: string }
   | { type: 'runtime_state'; conversationId: string; branchId: string; state: 'starting' | 'idle' | 'running' | 'reloading' | 'failed'; commands?: PiExtensionCommandInfo[]; generation?: number; error?: string }
-  | { type: 'runtime_branch_changed'; conversationId: string; previousConversationId?: string; previousBranchId: string; branchId: string; sessionFile?: string; leafEntryId?: string | null }
   | AgentInteractionRequest
   | AgentInteractionResolved
   | { type: 'pi_user_entry'; conversationId: string; messageId: string; entryId: string; sessionFile: string }

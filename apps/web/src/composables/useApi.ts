@@ -353,16 +353,19 @@ export function useApi() {
         body: JSON.stringify(body),
       }),
 
-    getBranches: (convId: string) =>
-      request<{ branches: any[] }>(`/conversations/${convId}/branches`),
+    getConversationContextUsage: (convId: string) =>
+      request<{ contextUsage: { tokens: number | null; contextWindow: number; percent: number | null; model?: string } | null }>(`/conversations/${convId}/context-usage`),
 
-    getConversationContextUsage: (convId: string, branchId?: string) =>
-      request<{ contextUsage: { tokens: number | null; contextWindow: number; percent: number | null; model?: string } | null }>(`/conversations/${convId}/context-usage`, {
-        params: branchId ? { branchId } : undefined,
+    /** Active-path history of the conversation's single Pi session. */
+    getConversationMessages: (convId: string) =>
+      request<{ messages: any[]; thinkingLevel: string | null }>(`/conversations/${convId}/messages`),
+
+    /** Select a path (e.g. a sibling variant of a user turn); returns the new active path. */
+    selectConversationEntry: (convId: string, entryId: string) =>
+      request<{ messages: any[]; thinkingLevel: string | null }>(`/conversations/${convId}/selection`, {
+        method: 'PUT',
+        body: JSON.stringify({ entryId }),
       }),
-
-    switchBranch: (convId: string, branchId: string) =>
-      request<{ messages: any[] }>(`/conversations/${convId}/switch-branch/${branchId}`, { method: 'POST' }),
 
     updateConversationTitle: (id: string, title: string) =>
       request(`/conversations/${id}/title`, {

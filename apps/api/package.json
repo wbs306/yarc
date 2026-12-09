@@ -8,6 +8,7 @@
     "pretypecheck": "pnpm --filter @yarc/db generate",
     "typecheck": "tsc --rootDir ../.. --noEmit",
     "test": "tsx --test src/services/*.test.ts src/lib/pi-runtime/*.test.ts",
+    "migrate:pi-sessions": "tsx src/maintenance/migrate-pi-sessions.ts",
     "prebuild": "pnpm --filter @yarc/db generate",
     "build": "tsc --rootDir ../.. --noEmit",
     "start": "tsx src/index.ts"

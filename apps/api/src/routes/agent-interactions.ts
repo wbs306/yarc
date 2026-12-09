@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { AppError } from '../lib/errors.js'
 import { agentInteractionRegistry } from '../lib/agent-interaction-registry.js'
 import { piService } from '../services/pi.service.js'
+import { CONVERSATION_SESSION_KEY } from '../services/pi-session-store.js'
 import type { AgentInteractionResponse, PiComposerMirror } from '@yarc/shared'
 
 const agentInteractions = new Hono()
@@ -9,9 +10,10 @@ const agentInteractions = new Hono()
 const isAction = (value: unknown): value is AgentInteractionResponse['action'] =>
   value === 'submit' || value === 'cancel' || value === 'chat'
 
-const runtimeKeyFromRequest = (conversationId: string, branchId: unknown) => ({
+// One Runtime per conversation; a client-supplied branchId is ignored.
+const runtimeKeyFromRequest = (conversationId: string, _branchId?: unknown) => ({
   conversationId,
-  branchId: typeof branchId === 'string' && branchId ? branchId : 'main',
+  branchId: CONVERSATION_SESSION_KEY,
 })
 
 agentInteractions.get('/runtime/:conversationId', async (c) => {
@@ -25,10 +27,9 @@ agentInteractions.post('/runtime/:conversationId/composer', async (c) => {
   if (!body || typeof body.text !== 'string' || typeof body.revision !== 'number') {
     throw new AppError('INVALID_REQUEST', 'text and revision are required', 400)
   }
-  const branchId = typeof body.branchId === 'string' && body.branchId ? body.branchId : 'main'
   const mirror: PiComposerMirror = {
     conversationId,
-    branchId,
+    branchId: CONVERSATION_SESSION_KEY,
     text: body.text,
     selectionStart: Number.isFinite(body.selectionStart) ? Number(body.selectionStart) : body.text.length,
     selectionEnd: Number.isFinite(body.selectionEnd) ? Number(body.selectionEnd) : body.text.length,

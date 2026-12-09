@@ -2,10 +2,11 @@ import assert from 'node:assert/strict'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { describe, it } from 'node:test'
+import { afterEach, describe, it } from 'node:test'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
-import { getSessionBranch, restoreSessionLeaf } from '../lib/pi-session-leaf.js'
-import { PiConversationService, type ConversationMessage } from './pi-conversation.service.js'
+import { restoreSessionLeaf } from '../lib/pi-session-leaf.js'
+import { PiConversationService, buildVariantIndex, type ConversationMessage } from './pi-conversation.service.js'
+import { piSessionStore, resolveSessionTip, type PiSessionRef } from './pi-session-store.js'
 
 const timestamp = '2026-01-01T00:00:00.000Z'
 const userEntry = (id: string, parentId: string | null, text: string) => ({
@@ -33,49 +34,55 @@ const assistantEntry = (
     timestamp: 1,
   },
 })
+const user = (text: string) => ({ role: 'user', content: [{ type: 'text', text }], timestamp: 1 }) as any
+const reply = (text = 'ok', stopReason = 'stop') => ({
+  role: 'assistant',
+  content: text ? [{ type: 'text', text }] : [],
+  stopReason,
+  ...(stopReason === 'error' ? { errorMessage: '500 Internal Server Error' } : {}),
+  timestamp: 1,
+}) as any
 
-describe('PiConversationService branch projection', () => {
-  it('maps an edited user after intervening custom entries and handles root forks', () => {
-    const service = new PiConversationService()
-    const entriesToMessages = (service as any).entriesToMessages.bind(service)
-    const entries = [
-      userEntry('user-1', null, 'first'),
-      assistantEntry('assistant-1', 'user-1', 'stop'),
-      { type: 'custom', id: 'context-1', parentId: 'assistant-1', timestamp, customType: 'yarc-context', data: {} },
-      userEntry('user-2', 'context-1', 'edited'),
-    ]
+/** Entries get millisecond timestamps; keep successive appends strictly ordered. */
+const tick = () => new Promise(resolveTick => setTimeout(resolveTick, 3))
 
-    const nested = entriesToMessages(entries, {
-      forkMessageId: 'display-anchor',
-      forkParentEntryId: 'assistant-1',
-    })
-    assert.equal(nested.find((message: any) => message.id === 'user-2')?.forkFromMessageId, 'display-anchor')
-
-    const root = entriesToMessages([userEntry('root-edit', null, 'edited root')], {
-      forkMessageId: 'original-root',
-      forkParentEntryId: null,
-    })
-    assert.equal(root[0]?.forkFromMessageId, 'original-root')
+const originalGetRef = piSessionStore.getRef.bind(piSessionStore)
+const useSession = (sessionFile: string, selection: { entryId: string; at: Date } | null = null) => {
+  piSessionStore.getRef = async (conversationId: string): Promise<PiSessionRef> => ({
+    conversationId,
+    sessionFile,
+    selectedEntryId: selection?.entryId || null,
+    selectedAt: selection?.at || null,
   })
+}
 
+/** A new Pi session as created by createAgentSession: setup entries precede the first prompt. */
+const createRealisticSession = (directory: string) => {
+  const manager = SessionManager.create(directory, directory)
+  manager.appendModelChange('openai', 'model-a')
+  manager.appendThinkingLevelChange('medium')
+  return manager
+}
+
+afterEach(() => { piSessionStore.getRef = originalGetRef })
+
+describe('PiConversationService session projection', () => {
   it('hides retry errors superseded in the same user turn', () => {
     const service = new PiConversationService()
-    const entriesToMessages = (service as any).entriesToMessages.bind(service)
-
-    const successfulRetry = entriesToMessages([
+    const successfulRetry = service.entriesToMessages([
       userEntry('user-1', null, 'question'),
       assistantEntry('error-1', 'user-1', 'error', 'temporary failure'),
       assistantEntry('error-2', 'error-1', 'error', 'temporary failure 2'),
       assistantEntry('success-1', 'error-2', 'stop'),
-    ])
-    assert.deepEqual(successfulRetry.map((message: any) => message.id), ['user-1', 'success-1'])
+    ] as any)
+    assert.deepEqual(successfulRetry.map(message => message.id), ['user-1', 'success-1'])
 
-    const exhaustedRetry = entriesToMessages([
+    const exhaustedRetry = service.entriesToMessages([
       userEntry('user-2', null, 'question'),
       assistantEntry('error-3', 'user-2', 'error', 'first failure'),
       assistantEntry('error-4', 'error-3', 'error', 'final failure'),
-    ])
-    assert.deepEqual(exhaustedRetry.map((message: any) => message.id), ['user-2', 'error-4'])
+    ] as any)
+    assert.deepEqual(exhaustedRetry.map(message => message.id), ['user-2', 'error-4'])
   })
 
   it('preserves raw display history when Pi edits model context', () => {
@@ -86,81 +93,190 @@ describe('PiConversationService branch projection', () => {
     manager.appendContextEdit(replaced, { content: 'model-only replacement' })
 
     const service = new PiConversationService()
-    const displayed = (service as any).entriesToMessages(manager.getBranch())
+    const displayed = service.entriesToMessages(manager.getBranch())
     assert.deepEqual(displayed.map((message: ConversationMessage) => message.content), ['original first', 'original second'])
     assert.deepEqual(manager.buildSessionContext().messages.map(message => message.role === 'user' ? message.content : undefined), ['model-only replacement'])
   })
 
-  it('restores the persisted active leaf after a tree navigation', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'yarc-session-leaf-'))
+  it('treats edits of the first and later turns as sibling variants inside one file', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'yarc-variants-'))
     try {
-      const manager = SessionManager.create(directory, directory)
-      const root = manager.appendMessage({ role: 'user', content: 'root', timestamp: 1 } as any)
-      const active = manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'active' }], stopReason: 'stop', timestamp: 1 } as any)
-      manager.branch(root)
-      manager.appendMessage({ role: 'assistant', content: [{ type: 'text', text: 'off path' }], stopReason: 'stop', timestamp: 1 } as any)
+      const manager = createRealisticSession(directory)
+      const firstUser = manager.appendMessage(user('first'))
+      manager.appendMessage(reply('first reply'))
+      const secondUser = manager.appendMessage(user('second'))
+      manager.appendMessage(reply('second reply'))
+      await tick()
 
-      const reopened = SessionManager.open(manager.getSessionFile()!, directory, directory)
-      assert.notEqual(reopened.getLeafId(), active)
-      assert.equal(restoreSessionLeaf(reopened, active), true)
-      assert.deepEqual(getSessionBranch(reopened, active).map(entry => entry.id), [root, active])
-      assert.equal(getSessionBranch(reopened, undefined).at(-1)?.id, reopened.getLeafId())
+      // Edit the first turn: navigateTree(user) lands on its parent (a setup
+      // entry here), and a model switch adds a model_change before the prompt.
+      manager.branch(manager.getEntry(firstUser)!.parentId!)
+      manager.appendModelChange('openai', 'model-b')
+      const editedFirst = manager.appendMessage(user('first, edited'))
+      manager.appendMessage(reply('edited reply'))
+      await tick()
+      // Edit the second turn of the original path.
+      manager.branch(manager.getEntry(secondUser)!.parentId!)
+      const editedSecond = manager.appendMessage(user('second, edited'))
+      const latest = manager.appendMessage(reply('latest'))
+
+      const index = buildVariantIndex(manager)
+      assert.deepEqual(index.groups.get(index.groupOf.get(firstUser)!), [firstUser, editedFirst])
+      assert.deepEqual(index.groups.get(index.groupOf.get(secondUser)!), [secondUser, editedSecond])
+
+      useSession(manager.getSessionFile()!)
+      const service = new PiConversationService()
+      const view = await service.getView('conversation-1')
+      assert.equal(view.messages.at(-1)?.id, latest)
+      const shownSecond = view.messages.find(message => message.id === editedSecond)
+      assert.deepEqual(shownSecond?.variants, { index: 1, total: 2, entryIds: [secondUser, editedSecond] })
+      const shownFirst = view.messages.find(message => message.id === firstUser)
+      assert.deepEqual(shownFirst?.variants, { index: 0, total: 2, entryIds: [firstUser, editedFirst] })
+      assert.equal(view.thinkingLevel, 'medium')
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
   })
 
-  it('excludes replay commits abandoned by context_compact but keeps newer descendants of the saved leaf', async () => {
+  it('does not present a turn after a context summary as a variant of the abandoned path', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'yarc-summary-variants-'))
+    try {
+      const manager = createRealisticSession(directory)
+      const root = manager.appendMessage(user('prefix'))
+      const rootReply = manager.appendMessage(reply())
+      const abandoned = manager.appendMessage(user('abandoned'))
+      manager.appendMessage(reply())
+      const summary = manager.branchWithSummary(rootReply, 'handoff summary')
+      manager.branch(summary)
+      const continued = manager.appendMessage(user('continued'))
+      const index = buildVariantIndex(manager)
+      assert.notEqual(index.groupOf.get(abandoned), index.groupOf.get(continued))
+      assert.equal(index.groups.get(index.groupOf.get(root)!)?.length, 1)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('resolves the active tip as the newest event, or below a newer explicit selection', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'yarc-tip-'))
+    try {
+      const manager = createRealisticSession(directory)
+      const firstUser = manager.appendMessage(user('first'))
+      const firstReply = manager.appendMessage(reply())
+      await tick()
+      manager.branch(manager.getEntry(firstUser)!.parentId!)
+      manager.appendMessage(user('edited'))
+      const editedReply = manager.appendMessage(reply())
+      await tick()
+
+      assert.equal(resolveSessionTip(manager, null), editedReply)
+      // Selecting the original variant continues from the newest entry below it.
+      const selectedAt = new Date()
+      assert.equal(resolveSessionTip(manager, { entryId: firstUser, at: selectedAt }), firstReply)
+      await tick()
+      // A later append (the Runtime continued) wins over the older selection.
+      manager.branch(firstReply)
+      const continued = manager.appendMessage(user('continue original'))
+      assert.equal(resolveSessionTip(manager, { entryId: firstUser, at: selectedAt }), continued)
+      // An unknown selection falls back to the newest entry.
+      assert.equal(resolveSessionTip(manager, { entryId: 'missing', at: new Date() }), continued)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('restores a selected leaf even when later off-path entries exist', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'yarc-session-leaf-'))
+    try {
+      const manager = SessionManager.create(directory, directory)
+      const root = manager.appendMessage({ role: 'user', content: 'root', timestamp: 1 } as any)
+      const active = manager.appendMessage(reply('active'))
+      manager.branch(root)
+      manager.appendMessage(reply('off path'))
+
+      const reopened = SessionManager.open(manager.getSessionFile()!, directory, directory)
+      assert.notEqual(reopened.getLeafId(), active)
+      assert.equal(restoreSessionLeaf(reopened, active), true)
+      assert.deepEqual(reopened.getBranch().map(entry => entry.id), [root, active])
+      assert.equal(restoreSessionLeaf(reopened, 'missing'), false)
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('selects a variant and validates the entry', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'yarc-select-'))
+    try {
+      const manager = createRealisticSession(directory)
+      const firstUser = manager.appendMessage(user('first'))
+      const firstReply = manager.appendMessage(reply())
+      await tick()
+      manager.branch(manager.getEntry(firstUser)!.parentId!)
+      manager.appendMessage(user('edited'))
+      manager.appendMessage(reply())
+      await tick()
+      useSession(manager.getSessionFile()!)
+      const saved: Array<[string, string | null]> = []
+      const originalSetSelection = piSessionStore.setSelection.bind(piSessionStore)
+      piSessionStore.setSelection = async (conversationId: string, entryId: string | null) => { saved.push([conversationId, entryId]) }
+      try {
+        const service = new PiConversationService()
+        const { tipId } = await service.selectEntry('conversation-1', firstUser)
+        assert.equal(tipId, firstReply)
+        assert.deepEqual(saved, [['conversation-1', firstUser]])
+        await assert.rejects(service.selectEntry('conversation-1', 'missing'), /Entry not found/)
+      } finally {
+        piSessionStore.setSelection = originalSetSelection
+      }
+    } finally {
+      await rm(directory, { recursive: true, force: true })
+    }
+  })
+
+  it('excludes replay commits abandoned by context_compact but keeps newer descendants of the tip', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'yarc-compact-replay-'))
     try {
       const manager = SessionManager.create(directory, directory)
       const root = manager.appendMessage({ role: 'user', content: 'prefix', timestamp: 1 })
       const oldUser = manager.appendMessage({ role: 'user', content: 'compact and continue', timestamp: 2 })
-      const oldAssistant = manager.appendMessage(assistantEntry('unused', null, 'stop').message as any)
+      const oldAssistant = manager.appendMessage(reply())
       const summary = manager.branchWithSummary(root, 'handoff summary')
       manager.branch(summary)
-      const after = manager.appendMessage(assistantEntry('unused', null, 'stop').message as any)
-      const newer = manager.appendMessage(assistantEntry('unused', null, 'stop').message as any)
+      const after = manager.appendMessage(reply())
       const sessionFile = manager.getSessionFile()!
+      useSession(sessionFile)
       const service = new PiConversationService()
-      ;(service as any).getBranchMeta = async () => ({ sessionFile, leafEntryId: after })
-      const state = await service.getStreamReplayState('conversation-1', 'main', [
+      const state = await service.getStreamReplayState('conversation-1', [
         { type: 'pi_user_entry', conversationId: 'conversation-1', messageId: 'old-user', entryId: oldUser, sessionFile },
         ...[
-          ['old-assistant', oldAssistant], ['after', after], ['newer', newer], ['unknown', 'missing-entry'],
+          ['old-assistant', oldAssistant], ['after', after], ['unknown', 'missing-entry'],
         ].map(([messageId, entryId]) => ({
           type: 'pi_assistant_entry' as const, conversationId: 'conversation-1', messageId, entryId, sessionFile,
         })),
         { type: 'pi_assistant_entry', conversationId: 'conversation-1', messageId: 'other-session', entryId: oldAssistant, sessionFile: '/other/session.jsonl' },
       ])
       assert.deepEqual(state.excludedMessageIds, ['old-user', 'old-assistant'])
-      assert.deepEqual(getSessionBranch(SessionManager.open(sessionFile), after).map(entry => entry.id), [root, summary, after])
-      ;(service as any).getBranchMeta = async () => ({ sessionFile, leafEntryId: 'legacy-missing-leaf' })
-      const fallback = await service.getStreamReplayState('conversation-1', 'main', [
-        { type: 'pi_assistant_entry', conversationId: 'conversation-1', messageId: 'newer', entryId: newer, sessionFile },
-      ])
-      assert.deepEqual(fallback.excludedMessageIds, [])
+      assert.deepEqual((await service.getMessages('conversation-1')).map(message => message.id), [root, summary, after])
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
   })
 
-  it('keeps pre-compact messages in chronological branch order for ordinary Pi compaction', async () => {
+  it('keeps pre-compact messages in chronological order for ordinary Pi compaction', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'yarc-native-compact-'))
     try {
       const manager = SessionManager.create(directory, directory)
       const root = manager.appendMessage({ role: 'user', content: 'question', timestamp: 1 })
-      const before = manager.appendMessage(assistantEntry('unused', null, 'stop').message as any)
+      const before = manager.appendMessage(reply())
       const compact = manager.appendCompaction('summary', before, 1000)
-      const after = manager.appendMessage(assistantEntry('unused', null, 'stop').message as any)
+      const after = manager.appendMessage(reply())
       const sessionFile = manager.getSessionFile()!
+      useSession(sessionFile)
       const service = new PiConversationService()
-      ;(service as any).getSessionFile = async () => sessionFile
-      ;(service as any).getBranchMeta = async () => ({ sessionFile, leafEntryId: after })
-      const messages = await service.getBranchMessages('conversation-1', 'main')
+      const messages = await service.getMessages('conversation-1')
       assert.deepEqual(messages.map(message => message.id), [root, before, compact, after])
       assert.equal(messages[2].isCompaction, true)
-      const replay = await service.getStreamReplayState('conversation-1', 'main', [
+      const replay = await service.getStreamReplayState('conversation-1', [
         { type: 'pi_assistant_entry', conversationId: 'conversation-1', messageId: 'before', entryId: before, sessionFile },
       ])
       assert.deepEqual(replay.excludedMessageIds, [])
@@ -169,137 +285,48 @@ describe('PiConversationService branch projection', () => {
     }
   })
 
-  it('loads history from one metadata snapshot and keeps the legacy session-file fallback', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'yarc-history-metadata-'))
-    try {
-      const manager = SessionManager.create(directory, directory)
-      const root = manager.appendMessage({ role: 'user', content: 'root', timestamp: 1 })
-      const reply = manager.appendMessage(assistantEntry('unused', null, 'stop').message as any)
-      const sessionFile = manager.getSessionFile()!
-      const service = new PiConversationService()
-      let fileLookups = 0
-      let metadataReads = 0
-      ;(service as any).getSessionFile = async () => { fileLookups++; return sessionFile }
-      ;(service as any).getBranchMeta = async () => { metadataReads++; return { sessionFile, leafEntryId: root } }
-      assert.deepEqual((await service.getBranchMessages('conversation-1', 'main')).map(message => message.id), [root])
-      assert.equal(metadataReads, 1)
-      assert.equal(fileLookups, 0)
-
-      ;(service as any).getBranchMeta = async () => null
-      assert.deepEqual((await service.getBranchMessages('conversation-1', 'main')).map(message => message.id), [root, reply])
-      assert.equal(fileLookups, 1)
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
-  it('prepares an exact in-place retry for the latest failed user turn', async () => {
+  it('prepares a retry of the latest failed turn on the selected path, not the physical leaf', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'yarc-failed-retry-'))
     try {
-      const manager = SessionManager.create(directory, directory)
-      const earlierUserId = manager.appendMessage({
-        role: 'user',
-        content: 'earlier',
-        timestamp: 1,
-      } as any)
-      manager.appendMessage({
-        role: 'assistant',
-        content: [{ type: 'text', text: 'ok' }],
-        stopReason: 'stop',
-        timestamp: 1,
-      } as any)
+      const manager = createRealisticSession(directory)
+      const earlierUserId = manager.appendMessage(user('earlier'))
+      const earlierReply = manager.appendMessage(reply())
       const prompt = '[context]\nfile: notes.md\n[/context]\n\nretry this request'
-      const failedUserId = manager.appendMessage({
-        role: 'user',
-        content: [{ type: 'text', text: prompt }],
-        timestamp: 1,
-      } as any)
-      manager.appendMessage({
-        role: 'assistant',
-        content: [],
-        stopReason: 'error',
-        errorMessage: '500 Internal Server Error',
-        timestamp: 1,
-      } as any)
+      const failedUserId = manager.appendMessage(user(prompt))
+      const failedReply = manager.appendMessage(reply('', 'error'))
+      await tick()
+      // Tree navigation without a summary: a newer off-path turn, then the
+      // user selects the failed path again (recorded as an explicit selection).
+      manager.branch(earlierReply)
+      manager.appendMessage(user('other path'))
+      manager.appendMessage(reply())
+      await tick()
+      useSession(manager.getSessionFile()!, { entryId: failedReply, at: new Date() })
 
       const service = new PiConversationService()
-      ;(service as any).getSessionFile = async () => manager.getSessionFile()
-
-      const retry = await service.prepareFailedTurnRetry('conversation-1', 'main', failedUserId)
+      const retry = await service.prepareFailedTurnRetry('conversation-1', failedUserId)
       assert.equal(retry.parentEntryId, manager.getEntry(failedUserId)?.parentId)
       assert.equal(retry.prompt, prompt)
       assert.equal(retry.content, 'retry this request')
-      await assert.rejects(
-        service.prepareFailedTurnRetry('conversation-1', 'main', earlierUserId),
-        /latest user turn/
-      )
+      await assert.rejects(service.prepareFailedTurnRetry('conversation-1', earlierUserId), /latest user turn/)
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
   })
 
-  it('rejects retrying a successful turn', async () => {
+  it('rejects retrying a successful turn and editing non-user entries', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'yarc-success-retry-'))
     try {
-      const manager = SessionManager.create(directory, directory)
-      const userId = manager.appendMessage({ role: 'user', content: 'question', timestamp: 1 } as any)
-      manager.appendMessage({
-        role: 'assistant',
-        content: [{ type: 'text', text: 'answer' }],
-        stopReason: 'stop',
-        timestamp: 1,
-      } as any)
-
+      const manager = createRealisticSession(directory)
+      const userId = manager.appendMessage(user('question'))
+      const assistantId = manager.appendMessage(reply('answer'))
+      useSession(manager.getSessionFile()!)
       const service = new PiConversationService()
-      ;(service as any).getSessionFile = async () => manager.getSessionFile()
-      await assert.rejects(
-        service.prepareFailedTurnRetry('conversation-1', 'main', userId),
-        /failed turn/
-      )
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
-  it('creates an empty child session when editing the root user', async () => {
-    const directory = await mkdtemp(join(tmpdir(), 'yarc-root-edit-'))
-    try {
-      const source = SessionManager.create(directory, directory)
-      const rootUserId = source.appendMessage({
-        role: 'user',
-        content: [{ type: 'text', text: 'original' }],
-        timestamp: 1,
-      } as any)
-      const assistantId = source.appendMessage({
-        role: 'assistant',
-        content: [{ type: 'text', text: 'reply' }],
-        stopReason: 'stop',
-        timestamp: 1,
-      } as any)
-      const sourceFile = source.getSessionFile()
-      assert.ok(sourceFile)
-
-      const service = new PiConversationService()
-      let savedLeaf: string | null | undefined
-      ;(service as any).getSessionFile = async () => sourceFile
-      ;(service as any).saveSessionInfo = async (
-        _conversationId: string,
-        _branchId: string,
-        _sessionFile: string,
-        leafEntryId: string | null | undefined
-      ) => { savedLeaf = leafEntryId }
-
-      const branch = await service.createBranchFromEdit('conversation-1', 'main', rootUserId, 'edited')
-      const opened = SessionManager.open(branch.sessionFile)
-
-      assert.equal(branch.forkEntryId, null)
-      assert.equal(savedLeaf, null)
-      assert.deepEqual(opened.getBranch(), [])
-      assert.equal(opened.getHeader()?.parentSession, sourceFile)
-      await assert.rejects(
-        service.createBranchFromEdit('conversation-1', 'main', assistantId, 'not allowed'),
-        /Only user messages can be edited/
-      )
+      await assert.rejects(service.prepareFailedTurnRetry('conversation-1', userId), /failed turn/)
+      await assert.rejects(service.prepareUserTurnReplacement('conversation-1', assistantId), /Only user messages/)
+      assert.deepEqual(await service.prepareUserTurnReplacement('conversation-1', userId), {
+        parentEntryId: manager.getEntry(userId)?.parentId,
+      })
     } finally {
       await rm(directory, { recursive: true, force: true })
     }
