@@ -1,4 +1,4 @@
-import type { CurrentChatResource } from '@yarc/shared'
+import type { ChatFileReferences, CurrentChatResource, ResolvedWorkspaceFileReference } from '@yarc/shared'
 
 // Mirrors apps/api/src/services/global-shared-file.service.ts: these data
 // roots are never reachable from a project chat through ../../ references.
@@ -9,7 +9,7 @@ export const isPublicSharedFilePath = (path: string) => {
   const segments = path.replace(/\\/g, '/').split('/')
   if (!segments.length || segments.some(segment => !segment || segment === '.' || segment === '..')) return false
   if (PROTECTED_SHARED_ROOTS.has(segments[0])) return false
-  return segments.every(segment => !segment.startsWith('.') || segment === '.env.example')
+  return segments.every(segment => !segment.endsWith('.lock') && (!segment.startsWith('.') || segment === '.env.example'))
 }
 
 export type ScopedChatResource =
@@ -39,4 +39,48 @@ export const scopeChatResource = (
   return isPublicSharedFilePath(resource.path)
     ? { resource: { ...resource, path: `../../${resource.path}` }, notice: '' }
     : { resource: null, notice: '当前文件位于受保护目录，项目对话无法通过 @current 引用' }
+}
+
+type FileTarget = { projectId: string | null; path: string }
+export type VisibleChatResource = { resource: CurrentChatResource; projectId: string | null }
+
+export async function inspectChatReferences(
+  references: ChatFileReferences,
+  chatProjectId: string | null,
+  visible: VisibleChatResource | null | undefined,
+  notice: string | undefined,
+  resolve: (path: string, projectId: string | null) => Promise<ResolvedWorkspaceFileReference | null>,
+) {
+  const scoped = references.current && visible ? scopeChatResource({ ...visible.resource }, visible.projectId, chatProjectId) : null
+  const currentResource = scoped?.resource ?? undefined
+  if (references.current && !currentResource) throw new Error(scoped?.notice || notice || '当前没有可引用的文件或文献库论文')
+
+  const external = new Map<string, FileTarget & { current: boolean }>()
+  const checked = new Map<string, FileTarget>()
+  const check = async (path: string, scope: string | null, current = false) => {
+    const key = JSON.stringify([scope, path])
+    let target = checked.get(key)
+    if (!target) {
+      const file = await resolve(path, scope)
+      if (!file || (file.scope === 'project' && !file.projectId)) throw new Error(`文件不存在或不可引用：${path}`)
+      target = { projectId: file.projectId ?? null, path: file.path }
+      checked.set(key, target)
+    }
+    if (target.projectId !== chatProjectId) {
+      const identity = JSON.stringify([target.projectId, target.path])
+      if (!external.has(identity)) external.set(identity, { ...target, current })
+    }
+    return target
+  }
+
+  if (currentResource?.type === 'file' && visible?.resource.type === 'file') {
+    const owner = visible.projectId
+    const path = visible.resource.path
+    const target = await check(currentResource.path, currentResource.projectId ?? chatProjectId, true)
+    if (target.projectId !== owner || target.path !== path) {
+      throw new Error('@current 引用目标已变化，请重新选择文件')
+    }
+  }
+  for (const path of references.paths) await check(path, chatProjectId)
+  return { currentResource, external: [...external.values()] }
 }

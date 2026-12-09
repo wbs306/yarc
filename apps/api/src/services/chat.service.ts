@@ -10,7 +10,7 @@ import { relative, resolve } from 'node:path'
 import { resolveConversationWorkspace, type ConversationWorkspace } from '../lib/conversation-workspace.js'
 import { findProjectForAbsolutePath, resolveProjectPath } from '../lib/project-path.js'
 import { resolvePublicSharedFileReference } from './global-shared-file.service.js'
-import type { ChatRequest, ChatEvent } from '@yarc/shared'
+import { parseChatFileReferences, type ChatRequest, type ChatEvent } from '@yarc/shared'
 
 interface ChatContext {
   paperId?: string
@@ -265,7 +265,8 @@ export class ChatService {
     let currentFileRef: string | null = null
     let workspace: ConversationWorkspace | null = null
     const conversationWorkspace = async () => workspace ??= await resolveConversationWorkspace(conversationId)
-    if (/@current\b/i.test(userContent)) {
+    const references = parseChatFileReferences(userContent)
+    if (references.current) {
       const current = context?.currentResource
       if (!current) throw new Error('使用 @current 时没有提供当前文件或文献库论文上下文')
 
@@ -312,10 +313,7 @@ export class ChatService {
     // @file references normally point into the current workspace. A selected
     // ../../ path is validated as a public shared-data reference and then
     // passed through the same file-reference/toolchain as every other @file.
-    const fileRefs: string[] = currentFileRef ? [currentFileRef] : []
-    for (const match of userContent.matchAll(/@file\s+([^@\s]+)/gi)) fileRefs.push(match[1])
-    const readMatch = userContent.match(/^\s*\/read\s+([^\s]+)/i)
-    if (readMatch?.[1]) fileRefs.push(readMatch[1])
+    const fileRefs = currentFileRef ? [currentFileRef, ...references.paths] : references.paths
 
     const uniqueFileRefs = [...new Set(fileRefs)]
     const outsideFileRefs = uniqueFileRefs.filter(reference => reference.replace(/\\/g, '/').startsWith('../'))

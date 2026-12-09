@@ -70,7 +70,7 @@ const isAbsoluteReference = (value: string) => isAbsolute(value)
 
 export const resolveProjectFileReference = async (projectId: string, path: string): Promise<ResolvedWorkspaceFileReference | null> => {
   try {
-    const resolved = await resolveProjectPath(projectId, path)
+    const resolved = await resolveProjectPath(projectId, assertProjectExposedPath(path))
     const info = await lstat(resolved.fullPath)
     return info.isFile() ? { scope: 'project', projectId, path: resolved.relativePath } : null
   } catch {

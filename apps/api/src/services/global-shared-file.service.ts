@@ -26,7 +26,7 @@ export const normalizePublicSharedFilePath = (value: string) => {
     throw new AppError('FORBIDDEN', 'This data area is not available through project @file references', 403)
   }
 
-  if (segments.some(segment => segment.startsWith('.') && segment !== '.env.example')) {
+  if (segments.some(segment => segment.endsWith('.lock') || (segment.startsWith('.') && segment !== '.env.example'))) {
     throw new AppError('FORBIDDEN', 'Hidden and sensitive files are not available through project @file references', 403)
   }
 

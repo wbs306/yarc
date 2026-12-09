@@ -4,7 +4,9 @@ import { useApi } from '@/composables/useApi'
 import { createClientId } from '@/lib/id'
 import { notifyInBackground } from '@/lib/desktop-notifications'
 import { STREAM_DRAIN_MS, safeRevealEnd, streamRevealCount } from '@/lib/stream-pacing'
-import type { ChatThinkingLevel, ConversationModelSettings, CurrentChatResource, PiExtensionCommandInfo, PiTuiSurfaceState, ThinkingLevel } from '@yarc/shared'
+import { parseChatFileReferences, type ChatFileReferences, type ChatThinkingLevel, type ConversationModelSettings, type CurrentChatResource, type PiExtensionCommandInfo, type PiTuiSurfaceState, type ThinkingLevel } from '@yarc/shared'
+
+type ReferenceCheck = (refs: ChatFileReferences, projectId: string | null, stillCurrent: () => boolean) => Promise<false | { currentResource?: CurrentChatResource }>
 
 export interface ChatSegment { type: 'text' | 'thinking' | 'tool' | 'error' | 'compaction' | 'branch_summary'; text?: string; toolCallId?: string }
 export interface Message {
@@ -118,6 +120,10 @@ export const useChatStore = defineStore('chat', () => {
   // The scope is independent of the visible page (library, files, settings or a
   // project workspace) and is persisted so reloading keeps the selected chat.
   const conversationScope = ref<string | null>(loadConversationScope())
+  const conversationWorkspaceProjectId = computed(() => {
+    const selected = conversations.value.find(item => item.id === currentConvId.value)
+    return selected ? selected.projectId || null : conversationScope.value
+  })
   // Scope whose list is loaded or currently loading; undefined before the first fetch.
   let conversationListScope: string | null | undefined
   const models = ref<ModelInfo[]>([])
@@ -1306,16 +1312,51 @@ export const useChatStore = defineStore('chat', () => {
 
   // ── Send message ──────────────────────────────────────────────────
 
-  const sendMessage = async (content: string, opts: { editMessageId?: string; retryMessageId?: string; currentResource?: CurrentChatResource } = {}) => {
+  const checkingReferences = ref(false)
+  let referenceCheck: ReferenceCheck | undefined
+  const registerReferenceCheck = (check: ReferenceCheck) => {
+    referenceCheck = check
+    return () => { if (referenceCheck === check) referenceCheck = undefined }
+  }
+
+  const sendMessage = async (content: string, opts: { editMessageId?: string; retryMessageId?: string; acceptDraft?: () => boolean } = {}) => {
     chatError.value = ''
+    const pdfAtSend = pdfContext.value
+    const pdf = pdfAtSend ? { ...pdfAtSend } : null
+    let currentResource: CurrentChatResource | undefined
+    // Retries replay the original canonical prompt; /compact doesn't inject file context.
+    const refs = !opts.retryMessageId && !/^\s*\/compact(?:\s|$)/i.test(content) ? parseChatFileReferences(content) : null
+    if (refs && (refs.current || refs.paths.length)) {
+      if (checkingReferences.value) return
+      const check = referenceCheck
+      const projectId = conversationWorkspaceProjectId.value
+      const conversation = currentConvId.value
+      const scope = conversationScope.value
+      const branch = currentBranchId.value
+      const stillCurrent = () => check === referenceCheck && conversation === currentConvId.value && scope === conversationScope.value
+        && projectId === conversationWorkspaceProjectId.value && branch === currentBranchId.value && !isStreaming.value
+      if (!check || projectId !== scope) { chatError.value = '对话尚未就绪，请稍后重新发送'; return }
+      checkingReferences.value = true
+      try {
+        const result = await check(refs, projectId, stillCurrent)
+        if (!result || !stillCurrent()) return
+        currentResource = result.currentResource
+      } catch (error) {
+        if (stillCurrent()) chatError.value = (error as Error).message || '无法核对文件引用，请重试'
+        return
+      } finally {
+        checkingReferences.value = false
+      }
+    }
+    if (opts.acceptDraft && !opts.acceptDraft()) return
     let assistantMsg: Message | null = null
     let convId = ''
     let streamConnectionToken: number | null = null
     let shouldReconnect = false
-    const requestContext = !opts.retryMessageId && (pdfContext.value || opts.currentResource)
+    const requestContext = !opts.retryMessageId && (pdf || currentResource)
       ? {
-          ...(pdfContext.value || { pageNumber: 0, selectedText: '' }),
-          ...(opts.currentResource ? { currentResource: opts.currentResource } : {}),
+          ...(pdf || { pageNumber: 0, selectedText: '' }),
+          ...(currentResource ? { currentResource } : {}),
         }
       : null
 
@@ -1377,7 +1418,7 @@ export const useChatStore = defineStore('chat', () => {
       } else syncStream()
       // A detached background send may settle after the user has moved to a
       // different conversation/resource; do not clear that new view's context.
-      if (!convId || currentConvId.value === convId) pdfContext.value = null
+      if ((!convId || currentConvId.value === convId) && pdfContext.value === pdfAtSend) pdfContext.value = null
     }
   }
 
@@ -2113,7 +2154,7 @@ export const useChatStore = defineStore('chat', () => {
     uiStatus, uiWidgets, uiFooterText, uiFooterSurfaceId, uiHeaderLines, uiHeaderSurfaceId, uiTitle, uiWorking, toolsExpanded,
     runtimeCommands, runtimeState, tuiSurfaces,
     activeSubagentRuns,
-    conversationScope,
+    conversationScope, conversationWorkspaceProjectId, checkingReferences, registerReferenceCheck,
     setCurrentModel, setReasoningEffort, fetchConversations, setConversationScope, fetchModels,
     createConversation, renameConversation, deleteConversation, selectConversation,
     sendMessage, stopStreaming, selectVariant, respondInteraction, dismissInteraction,

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isPublicSharedFilePath, scopeChatResource } from './chat-scope'
+import { parseChatFileReferences, type ResolvedWorkspaceFileReference } from '@yarc/shared'
+import { inspectChatReferences, isPublicSharedFilePath, scopeChatResource } from './chat-scope'
 
 test('library papers are available to every chat scope', () => {
   const paper = { type: 'paper' as const, paperId: 'p1', title: 'Paper' }
@@ -44,4 +45,49 @@ test('public shared paths exclude protected roots, hidden segments and traversal
   assert.equal(isPublicSharedFilePath('notes/.secret'), false)
   assert.equal(isPublicSharedFilePath('notes/../papers/a.md'), false)
   assert.equal(isPublicSharedFilePath(''), false)
+})
+
+const editor = (projectId: string | null) => ({ resource: { type: 'file' as const, path: 'notes.md' }, projectId })
+const resolveFixture = async (path: string, scope: string | null): Promise<ResolvedWorkspaceFileReference | null> => {
+  if ((scope === 'a' && path === '../beta/notes.md') || (!scope && path === 'projects/beta/notes.md')) return { scope: 'project', projectId: 'b', path: 'notes.md' }
+  if (scope && path === '../../notes.md') return { scope: 'global', path: 'notes.md' }
+  if (path !== 'notes.md') return null
+  return scope ? { scope: 'project', projectId: scope, path } : { scope: 'global', path }
+}
+
+test('ordinary text ignores the editor; local explicit refs resolve in the chat even with a namesake open elsewhere', async () => {
+  const unrelated = editor('b')
+  assert.deepEqual(await inspectChatReferences(parseChatFileReferences('你好'), 'a', unrelated, '', assert.fail), { currentResource: undefined, external: [] })
+  assert.deepEqual(await inspectChatReferences(parseChatFileReferences('@file notes.md'), 'a', unrelated, '', resolveFixture), { currentResource: undefined, external: [] })
+  assert.deepEqual((await inspectChatReferences(parseChatFileReferences('@current'), 'a', editor('a'), '', resolveFixture)).external, [])
+})
+
+test('snapshot @current and collect distinct external identities once across /read, @file and @current', async () => {
+  const open = editor('b')
+  const pending = inspectChatReferences(parseChatFileReferences('/read ../../notes.md\n@CURRENT @file ../beta/notes.md @file notes.md'), 'a', open, '', resolveFixture)
+  open.resource.path = 'switched.md'
+  open.projectId = 'a'
+  assert.deepEqual(await pending, {
+    currentResource: { type: 'file', projectId: 'b', path: 'notes.md' },
+    external: [{ projectId: 'b', path: 'notes.md', current: true }, { projectId: null, path: 'notes.md', current: false }],
+  })
+})
+
+test('global and project chats distinguish public files, project files and library papers', async () => {
+  const inspect = (text: string, project: string | null, visible: Parameters<typeof inspectChatReferences>[2]) =>
+    inspectChatReferences(parseChatFileReferences(text), project, visible, '', resolveFixture)
+  assert.deepEqual(await inspect('@current', 'a', editor(null)), {
+    currentResource: { type: 'file', path: '../../notes.md' }, external: [{ projectId: null, path: 'notes.md', current: true }],
+  })
+  assert.deepEqual((await inspect('@file projects/beta/notes.md', null, null)).external, [{ projectId: 'b', path: 'notes.md', current: false }])
+  const paper = { type: 'paper' as const, paperId: 'p', title: 'Paper' }
+  assert.deepEqual(await inspect('@current', 'a', { resource: paper, projectId: null }), { currentResource: paper, external: [] })
+})
+
+test('unavailable current, protected, unresolved and mismatched targets all fail closed', async () => {
+  const refs = parseChatFileReferences('@current')
+  await assert.rejects(inspectChatReferences(refs, 'a', null, '请选择文件', assert.fail), /请选择文件/)
+  await assert.rejects(inspectChatReferences(refs, 'a', { resource: { type: 'file', path: 'papers/x.md' }, projectId: null }, '', assert.fail), /受保护目录/)
+  await assert.rejects(inspectChatReferences(parseChatFileReferences('@file ../beta/missing.md'), 'a', null, '', resolveFixture), /不存在或不可引用/)
+  await assert.rejects(inspectChatReferences(refs, 'a', editor('b'), '', path => resolveFixture(path, 'a')), /目标已变化/)
 })

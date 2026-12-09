@@ -99,6 +99,46 @@ const mockNotificationConversation = (t: TestContext, probe: () => object) => {
   })
 }
 
+test('reference checks precede draft acceptance and sending, including cancellation, duplicate clicks and scope changes', async t => {
+  setupBrowser()
+  MockWebSocket.instances = []
+  mockNotificationConversation(t, () => ({ message: null }))
+  const store = useChatStore(createPinia())
+  await store.selectConversation('selected')
+  let accepted = 0
+  const options = { acceptDraft: () => { accepted++; return true } }
+  let decide!: (allow: boolean) => void
+  let checks = 0
+  store.registerReferenceCheck(async () => {
+    checks++
+    return await new Promise<boolean>(resolve => { decide = resolve }) ? { currentResource: { type: 'file', projectId: 'b', path: 'notes.md' } } : false
+  })
+  const cancelled = store.sendMessage('@current', options)
+  await store.sendMessage('@current', options)
+  assert.equal(checks, 1)
+  assert.equal(store.checkingReferences, true)
+  decide(false)
+  await cancelled
+  const switched = store.sendMessage('@current', options)
+  store.conversationScope = 'different'
+  decide(true)
+  await switched
+  assert.equal(accepted, 0)
+  assert.equal(MockWebSocket.instances.length, 0)
+  assert.equal(store.checkingReferences, false)
+
+  store.conversationScope = null
+  const confirmed = store.sendMessage('@current', options)
+  decide(true)
+  await new Promise<void>(resolve => setImmediate(resolve))
+  const socket = MockWebSocket.instances.at(-1)!
+  socket.open()
+  assert.deepEqual(JSON.parse(socket.sent[0]).context.currentResource, { type: 'file', projectId: 'b', path: 'notes.md' })
+  assert.equal(accepted, 1)
+  socket.receive({ type: 'done' })
+  await confirmed
+})
+
 const questionRequest = (requestId: string, streamMessageId: string) => ({
   type: 'agent_interaction_request', requestId, streamMessageId, kind: 'questionnaire',
   conversationId: 'notification-conv', branchId: 'main', payload: {}, message: 'Private question',

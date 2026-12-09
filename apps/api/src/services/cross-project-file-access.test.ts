@@ -36,6 +36,7 @@ await mkdir(join(projectsDir, 'orphan'), { recursive: true })
 await writeFile(join(projectsDir, 'beta/notes/plan.md'), 'beta plan\n')
 await writeFile(join(projectsDir, 'beta/.git/config'), '[core]\n')
 await writeFile(join(projectsDir, 'orphan/plan.md'), 'orphan\n')
+await writeFile(join(projectsDir, 'beta/internal.lock'), 'fixture\n')
 
 test.after(() => rm(root, { recursive: true, force: true }))
 
@@ -55,6 +56,7 @@ test('project file references resolve files of other research projects', async (
   assert.equal(await projectFileService.resolveFileReference('project-a', '../beta/.git/config'), null)
   assert.equal(await projectFileService.resolveFileReference('project-a', '../orphan/plan.md'), null)
   assert.equal(await projectFileService.resolveFileReference('project-a', '../beta/missing.md'), null)
+  assert.equal(await projectFileService.resolveFileReference('project-a', '../beta/internal.lock'), null)
 })
 
 test('agent file access is routed to the owning project and keeps .git protected', async () => {

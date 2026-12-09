@@ -11,7 +11,7 @@ import { useLiveFiles, type LiveFileClient } from '@/composables/useLiveFiles'
 import { useLatexProjectIndex } from '@/composables/useLatexProjectIndex'
 import { getOfflineWorkspaceTree, putOfflineWorkspaceTree } from '@/lib/offline-workspace-cache'
 import { normalizeFileReferencePath } from '@/lib/workspace-file-reference'
-import { scopeChatResource } from '@/lib/chat-scope'
+import type { VisibleChatResource } from '@/lib/chat-scope'
 import { retainPdfReader, missingTemporaryReaderMessage, type CachedPdfReader } from '@/lib/pdf-reader-cache'
 import { LATEX_PREVIEW_STORAGE_KEY, parseLatexPreviewSessions, rememberLatexPreviewSession, serializeLatexPreviewSessions, type LatexPreviewSession } from '@/lib/latex-preview-session'
 import LatexPreviewSurface from '@/components/files/LatexPreviewSurface.vue'
@@ -1770,20 +1770,14 @@ const projectIdFromRoute = () => conversationProjectIdForRoute(
 // Workspace of the chat panel. It is chosen in the chat header and may differ
 // from the visible page, so file references in messages must use it rather
 // than the route.
-const chatWorkspaceProjectId = () => {
-  const conversationId = chatStore.currentConvId
-  const conversation = conversationId
-    ? chatStore.conversations.find(item => item.id === conversationId)
-    : undefined
-  return conversation ? conversation.projectId || null : chatStore.conversationScope
-}
+const chatWorkspaceProjectId = () => chatStore.conversationWorkspaceProjectId
 
 const navigateToWorkspace = async (projectId: string | null) => {
   const target = projectId
     ? router.resolve({ name: 'project-workspace', params: { id: projectId } }).fullPath
     : router.resolve({ name: 'files' }).fullPath
   if (route.fullPath !== target) {
-    await router.push(target)
+    await router.push({ path: target, state: { preserveChatScope: true } })
     await nextTick()
   }
   sidebarMode.value = 'files'
@@ -2657,17 +2651,16 @@ watch(
       && (!isProjectWorkspaceRoute || previousProjectId !== projectId)
     if (enteringProjectWorkspace || leavingProjectWorkspace) resetWorkspaceScope()
 
-    // The chat scope is independent of the visible page: opening a paper, the
-    // library, global files or settings keeps the current conversation. Only
-    // entering a project workspace from elsewhere selects that project's chat;
-    // the user can switch scope at any time from the chat header.
+    // Explicit project entry selects its chat; navigation to open a file (even
+    // in another project) keeps the current chat and its unsent draft.
+    const preserveChatScope = window.history.state?.preserveChatScope === true
     const routeProjectId = conversationProjectIdForRoute(name, projectId)
     const previousRouteProjectId = previous
       ? conversationProjectIdForRoute(previousName, previousProjectId)
       : undefined
     if (previousRouteProjectId === undefined) {
-      void chatStore.setConversationScope(routeProjectId ?? chatStore.conversationScope)
-    } else if (routeProjectId && routeProjectId !== previousRouteProjectId) {
+      void chatStore.setConversationScope(preserveChatScope ? chatStore.conversationScope : routeProjectId ?? chatStore.conversationScope)
+    } else if (routeProjectId && routeProjectId !== previousRouteProjectId && !preserveChatScope) {
       void chatStore.setConversationScope(routeProjectId)
     }
 
@@ -2804,7 +2797,7 @@ const activePaper = computed(() => {
 })
 // Resource visible in the main view, with the workspace that owns file paths
 // (null = shared data root).
-const visibleChatResource = computed<{ resource: CurrentChatResource; projectId: string | null } | null>(() => {
+const visibleChatResource = computed<VisibleChatResource | null>(() => {
   if (hasPaper.value && activePaper.value && !isTemporaryReader.value) {
     return { resource: { type: 'paper', paperId: activePaper.value.id, title: activePaper.value.title }, projectId: null }
   }
@@ -2824,16 +2817,7 @@ const visibleChatResource = computed<{ resource: CurrentChatResource; projectId:
   if (isProjectMode.value && projectResource.value) return { resource: projectResource.value, projectId: projectWorkspaceId.value || null }
   return null
 })
-// The chat may be scoped to a different workspace than the page, so @current
-// paths are rewritten for (or rejected by) the chat's workspace.
-const scopedChatResource = computed(() => {
-  const visible = visibleChatResource.value
-  return visible ? scopeChatResource(visible.resource, visible.projectId, chatWorkspaceProjectId()) : null
-})
-const currentChatResource = computed<CurrentChatResource | null>(() => scopedChatResource.value?.resource ?? null)
-const showCurrentChatResourceNotice = computed(() => !isProjectMode.value && !scopedChatResource.value?.notice)
 const currentChatResourceNotice = computed(() => {
-  if (scopedChatResource.value?.notice) return scopedChatResource.value.notice
   if (isProjectWorkspace.value && !selectedWorkspaceFile.value) return '请先在项目文件中选择一个文件'
   if (isProjectMode.value && !projectResource.value && !isProjectWorkspace.value) return '请先在 Project Files 中选择一个文件'
   if (!isTemporaryReader.value || !activeReaderTab.value) return ''
@@ -2963,7 +2947,7 @@ const switchWorkspaceTab = async (file: WorkspaceRecentFile) => {
       ? { name: 'project-workspace', params: { id: file.projectId } }
       : { path: '/files' }
     const targetPath = router.resolve(target).path
-    if (route.path !== targetPath) await router.push(target)
+    if (route.path !== targetPath) await router.push({ ...target, state: { preserveChatScope: true } })
     await nextTick()
     if (route.path !== targetPath) return
     sidebarMode.value = 'files'
@@ -6491,10 +6475,10 @@ const showSearchPaperPopup = (paper: any) => {
           @mousedown="startResize('right', $event)"
         />
         <ChatPanel
-          :current-resource="currentChatResource"
+          :visible-resource="visibleChatResource"
           :current-resource-notice="currentChatResourceNotice"
           :resolve-file-reference="resolveWorkspaceFileReference"
-          :show-current-resource-notice="showCurrentChatResourceNotice"
+          :show-current-resource-notice="!isProjectMode"
           @close="isMobile ? (mobileChat = false) : closeChatPanel()"
           @open-file="openWorkspaceFileReference"
         >

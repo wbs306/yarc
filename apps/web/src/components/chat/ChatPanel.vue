@@ -11,14 +11,15 @@ import ReasoningEffort from './ReasoningEffort.vue'
 import AgentInteractionHost from '@/components/agent/AgentInteractionHost.vue'
 import ExtensionTuiSurface from '@/components/agent/ExtensionTuiSurface.vue'
 import MarkdownContent from '@/components/markdown/MarkdownContent.vue'
-import type { CurrentChatResource, Project } from '@yarc/shared'
+import { parseChatFileReferences, type Project } from '@yarc/shared'
+import { useApi } from '@/composables/useApi'
 import { requestJson } from '@/lib/api-request'
-import { isPublicSharedFilePath } from '@/lib/chat-scope'
+import { inspectChatReferences, isPublicSharedFilePath, scopeChatResource, type VisibleChatResource } from '@/lib/chat-scope'
 import { fetchActiveProjects, useProjectsStore } from '@/stores/projects'
 import { useRoute } from 'vue-router'
 
 const props = defineProps<{
-  currentResource?: CurrentChatResource | null
+  visibleResource?: VisibleChatResource | null
   currentResourceNotice?: string
   showCurrentResourceNotice?: boolean
   resolveFileReference?: (path: string) => Promise<string | null>
@@ -72,14 +73,14 @@ const loadScopeProjects = async () => {
     if (request === scopeProjectsRequest) scopeProjectsLoading.value = false
   }
 }
-const chatScopeLabel = computed(() => {
-  const scope = chatStore.conversationScope
-  if (!scope) return '通用'
-  return scopeProjects.value.find(project => project.id === scope)?.name
-    || (projectsStore.currentProject?.id === scope ? projectsStore.currentProject.name : '')
-    || projectsStore.projects.find(project => project.id === scope)?.name
-    || '科研项目'
-})
+const workspaceName = (id: string | null) => {
+  if (!id) return '通用文件区'
+  return scopeProjects.value.find(project => project.id === id)?.name
+    || (projectsStore.currentProject?.id === id ? projectsStore.currentProject.name : '')
+    || projectsStore.projects.find(project => project.id === id)?.name
+    || `项目 ${id}`
+}
+const chatScopeLabel = computed(() => chatStore.conversationScope ? workspaceName(chatStore.conversationScope) : '通用')
 const toggleScopeMenu = () => {
   scopeMenuOpen.value = !scopeMenuOpen.value
   if (scopeMenuOpen.value) {
@@ -476,7 +477,7 @@ const suggestions = computed<SuggestionItem[]>(() => {
     const matchStart = atMatch.index!
     const matchEnd = matchStart + atMatch[0].length
     const items: SuggestionItem[] = []
-    if ('current'.startsWith(prefix) || !prefix) items.push({ label: '@current', insert: '@current ', hint: props.currentResource ? `引用当前${props.currentResource.type === 'paper' ? '论文' : '文件'}` : props.currentResourceNotice || '当前没有可引用内容', type: 'current', matchStart, matchEnd })
+    if ('current'.startsWith(prefix) || !prefix) items.push({ label: '@current', insert: '@current ', hint: currentTargetLabel.value, type: 'current', matchStart, matchEnd })
     if ('file'.startsWith(prefix) || !prefix) items.push({ label: '@file', insert: '@file ', hint: '引用工作区文件', type: 'file', matchStart, matchEnd })
     if ('paper'.startsWith(prefix) || !prefix) items.push({ label: '@paper', insert: '@paper ', hint: '引用论文', type: 'paper', matchStart, matchEnd })
     if ('category'.startsWith(prefix) || !prefix) items.push({ label: '@category', insert: '@category ', hint: '引用分类', type: 'category', matchStart, matchEnd })
@@ -748,6 +749,37 @@ watch(convMenuOpen, (open) => {
 
 // ── Send / Edit ─────────────────────────────────────────────────────────────
 
+const api = useApi()
+const describeFile = (file: { projectId: string | null; path: string }) => `${workspaceName(file.projectId)} / ${file.path}`
+const currentTargetLabel = computed(() => {
+  const visible = props.visibleResource
+  if (!visible) return props.currentResourceNotice || '当前没有可引用的文件或文献库论文'
+  const { resource, projectId } = visible
+  if (resource.type === 'paper') return `文献库 / ${resource.title}`
+  const { notice } = scopeChatResource(resource, projectId, chatStore.conversationWorkspaceProjectId)
+  return notice || describeFile({ projectId, path: resource.path })
+})
+const currentPreview = computed(() => !/^\s*\/(?:btw|compact|model|thinking)(?:\s|$)/i.test(inputText.value)
+  && parseChatFileReferences(inputText.value).current ? currentTargetLabel.value : '')
+const unregisterReferenceCheck = chatStore.registerReferenceCheck(async (refs, projectId, stillCurrent) => {
+  const { currentResource, external } = await inspectChatReferences(refs, projectId, props.visibleResource, props.currentResourceNotice,
+    async (path, scope) => (await api.resolveFileReference(path, scope)).file)
+  if (!stillCurrent()) return false
+  if (external.length) {
+    const files = external.map(file => `${file.current ? '@current → ' : ''}${describeFile(file)}`).join('\n')
+    if (!await confirm({
+      title: `这条消息将发送到「${projectId ? workspaceName(projectId) : '通用'}」对话`,
+      message: `消息引用了其他工作区的文件：\n${files}\n发送后，对话不会切换。`,
+      cancelText: '返回编辑', confirmText: '引用并发送',
+    })) {
+      if (stillCurrent()) textareaRef.value?.focus()
+      return false
+    }
+  }
+  return { currentResource }
+})
+onBeforeUnmount(unregisterReferenceCheck)
+
 const resetComposer = () => {
   inputText.value = ''
   if (textareaRef.value) textareaRef.value.style.height = 'auto'
@@ -831,15 +863,9 @@ const handleWebSlashCommand = async (text: string): Promise<boolean> => {
 
 const send = async () => {
   const text = inputText.value.trim()
-  if (!text || chatStore.isStreaming) return
+  if (!text || chatStore.isStreaming || chatStore.checkingReferences) return
 
   if (await handleWebSlashCommand(text)) return
-
-  const referencesCurrent = /@current\b/i.test(text)
-  if (referencesCurrent && !props.currentResource) {
-    chatStore.chatError = props.currentResourceNotice || '当前没有可引用的文件或文献库论文'
-    return
-  }
 
   const btwMatch = text.match(/^\/btw(?:\s+([\s\S]+))?$/i)
   if (btwMatch) {
@@ -848,33 +874,36 @@ const send = async () => {
       chatStore.chatError = '请输入 /btw 后面的侧问内容'
       return
     }
-    inputText.value = ''
-    if (textareaRef.value) textareaRef.value.style.height = 'auto'
+    const refs = parseChatFileReferences(question)
+    if (refs.current || refs.paths.length) {
+      chatStore.chatError = '/btw 侧问不附带新的文件引用；请移除引用或作为主消息发送'
+      return
+    }
+    resetComposer()
     try { await chatStore.askBtw(question) }
     catch (err) { chatStore.chatError = (err as Error).message || '侧问失败' }
     return
   }
 
-  // Push to sent history (deduplicate consecutive)
-  if (!sentHistory.value.length || sentHistory.value[sentHistory.value.length - 1] !== text) {
-    sentHistory.value.push(text)
-  }
-  historyIndex.value = -1
-  historyDraft.value = ''
-  historyDraftSelection.value = null
-  autoScroll.value = true
-  const editMessageId = editingMessageId.value || undefined
-  inputText.value = ''
-  editingMessageId.value = ''
-  // Reset textarea height
-  if (textareaRef.value) textareaRef.value.style.height = 'auto'
-  const sendPromise = chatStore.sendMessage(text, {
-    editMessageId,
-    currentResource: referencesCurrent ? props.currentResource || undefined : undefined,
+  const editMessageId = editingMessageId.value
+  await chatStore.sendMessage(text, {
+    editMessageId: editMessageId || undefined,
+    acceptDraft: () => {
+      if (inputText.value.trim() !== text || editingMessageId.value !== editMessageId) {
+        chatStore.chatError = '草稿已修改，请重新发送'
+        return false
+      }
+      if (sentHistory.value.at(-1) !== text) sentHistory.value.push(text)
+      historyIndex.value = -1
+      historyDraft.value = ''
+      historyDraftSelection.value = null
+      autoScroll.value = true
+      editingMessageId.value = ''
+      resetComposer()
+      void nextTick(scrollBottom)
+      return true
+    },
   })
-  await nextTick()
-  scrollBottom()
-  await sendPromise
 }
 
 const beginEdit = (msg: any) => {
@@ -1708,7 +1737,10 @@ const contextUsageTitle = computed(() => {
         <span>📄 {{ chatStore.pdfContext.documentTitle || currentPaperTitle || (chatStore.pdfContext.temporaryPdf ? '临时 PDF' : '论文') }} · 第{{ chatStore.pdfContext.pageNumber }}页</span>
         <button @click="chatStore.pdfContext = null">✕</button>
       </div>
-      <div v-if="props.currentResourceNotice && props.showCurrentResourceNotice !== false" class="context-badge">
+      <div v-if="currentPreview" class="context-badge" :title="currentPreview">
+        <span>@current → {{ currentPreview }}</span>
+      </div>
+      <div v-else-if="props.currentResourceNotice && props.showCurrentResourceNotice !== false" class="context-badge">
         <span>⏳ {{ props.currentResourceNotice }}</span>
       </div>
       <div v-if="chatStore.chatError" class="chat-error">
@@ -1749,7 +1781,7 @@ const contextUsageTitle = computed(() => {
       <div v-if="!customEditorSurface" class="input-row">
         <textarea ref="textareaRef" v-model="inputText" @keydown="onKeydown" @select="syncComposerMirror(); refreshExtensionAutocomplete(inputText)" @click="syncComposerMirror(); refreshExtensionAutocomplete(inputText)" @keyup="syncComposerMirror(); refreshExtensionAutocomplete(inputText)" placeholder="输入消息…" rows="1" class="chat-textarea" />
         <button v-if="chatStore.isStreaming" class="send-btn stop" @click="chatStore.stopStreaming()"><span>■</span></button>
-        <button v-else class="send-btn" :disabled="!inputText.trim()" @click="send">
+        <button v-else class="send-btn" :disabled="!inputText.trim() || chatStore.checkingReferences" :title="chatStore.checkingReferences ? '正在核对文件引用' : '发送'" @click="send">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
         </button>
       </div>

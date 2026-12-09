@@ -366,8 +366,10 @@ export class FileService {
         fullPath = await this.resolvePath(rawPath)
       }
 
+      const path = this.toRelativePath(fullPath)
+      if (this.isHiddenPath(path)) return null
       const info = await stat(fullPath)
-      return info.isFile() ? this.toRelativePath(fullPath) : null
+      return info.isFile() ? path : null
     } catch {
       return null
     }

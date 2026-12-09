@@ -15,7 +15,11 @@ const icon = computed<ConfirmIcon>(() => current.value?.icon ?? (current.value?.
 const onKeydown = (e: KeyboardEvent) => {
   if (!open.value) return
   if (e.key === 'Escape') { e.preventDefault(); cancel() }
-  else if (e.key === 'Enter') { e.preventDefault(); accept() }
+  else if (e.key === 'Enter') {
+    if (e.repeat) { e.preventDefault(); return }
+    // Let a focused action (including Cancel) handle Enter natively.
+    if (!(e.target instanceof HTMLButtonElement && e.target.closest('.confirm-actions'))) { e.preventDefault(); accept() }
+  }
 }
 watch(open, (isOpen) => {
   if (isOpen) {
@@ -161,6 +165,9 @@ watch(open, (isOpen) => {
   color: var(--color-text-secondary);
   margin: 0;
   word-break: break-word;
+  white-space: pre-line;
+  max-height: 50dvh;
+  overflow-y: auto;
 }
 
 /* ── Actions ────────────────────────────────────────────────────────────── */
