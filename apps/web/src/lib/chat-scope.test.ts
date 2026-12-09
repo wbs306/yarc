@@ -84,6 +84,18 @@ test('global and project chats distinguish public files, project files and libra
   assert.deepEqual(await inspect('@current', 'a', { resource: paper, projectId: null }), { currentResource: paper, external: [] })
 })
 
+test('an open temporary paper needs no confirmation, but is still validated and other external files still prompt', async () => {
+  const path = 'temporary-pdfs/x/content.md'
+  const temporary = { resource: { type: 'file' as const, path }, projectId: null, temporaryPaper: true }
+  const resolvePaper = async (reference: string, scope: string | null) =>
+    reference === `../../${path}` && scope === 'a' ? { scope: 'global' as const, path } : resolveFixture(reference, scope)
+  const inspect = (text: string, visible = temporary) => inspectChatReferences(parseChatFileReferences(text), 'a', visible, '', resolvePaper)
+  assert.deepEqual(await inspect(`@current @file ../../${path}`), { currentResource: { type: 'file', path: `../../${path}` }, external: [] })
+  assert.deepEqual((await inspect('@current @file ../beta/notes.md')).external, [{ projectId: 'b', path: 'notes.md', current: false }])
+  assert.deepEqual((await inspect('@current', { ...temporary, temporaryPaper: false })).external, [{ projectId: null, path, current: true }])
+  await assert.rejects(inspectChatReferences(parseChatFileReferences('@current'), 'a', temporary, '', async () => null), /不存在或不可引用/)
+})
+
 test('unavailable current, protected, unresolved and mismatched targets all fail closed', async () => {
   const refs = parseChatFileReferences('@current')
   await assert.rejects(inspectChatReferences(refs, 'a', null, '请选择文件', assert.fail), /请选择文件/)

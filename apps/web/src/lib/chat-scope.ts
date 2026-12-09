@@ -42,7 +42,8 @@ export const scopeChatResource = (
 }
 
 type FileTarget = { projectId: string | null; path: string }
-export type VisibleChatResource = { resource: CurrentChatResource; projectId: string | null }
+/** temporaryPaper: the parsed Markdown of a temporary PDF reader, treated like a library paper rather than a workspace file. */
+export type VisibleChatResource = { resource: CurrentChatResource; projectId: string | null; temporaryPaper?: boolean }
 
 export async function inspectChatReferences(
   references: ChatFileReferences,
@@ -57,6 +58,10 @@ export async function inspectChatReferences(
 
   const external = new Map<string, FileTarget & { current: boolean }>()
   const checked = new Map<string, FileTarget>()
+  // Papers are not workspace files: an open temporary paper never needs confirmation.
+  const paperIdentity = visible?.temporaryPaper && visible.resource.type === 'file'
+    ? JSON.stringify([visible.projectId, visible.resource.path])
+    : ''
   const check = async (path: string, scope: string | null, current = false) => {
     const key = JSON.stringify([scope, path])
     let target = checked.get(key)
@@ -68,7 +73,7 @@ export async function inspectChatReferences(
     }
     if (target.projectId !== chatProjectId) {
       const identity = JSON.stringify([target.projectId, target.path])
-      if (!external.has(identity)) external.set(identity, { ...target, current })
+      if (identity !== paperIdentity && !external.has(identity)) external.set(identity, { ...target, current })
     }
     return target
   }

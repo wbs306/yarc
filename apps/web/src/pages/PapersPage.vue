@@ -2806,6 +2806,7 @@ const visibleChatResource = computed<VisibleChatResource | null>(() => {
     return {
       resource: { type: 'file', path: activeReaderTab.value.temporaryPdfPath, name: `${activeReaderTab.value.paper.title}.md` },
       projectId: null,
+      temporaryPaper: true,
     }
   }
   if (!hasPaper.value && sidebarMode.value === 'files' && selectedWorkspaceFile.value?.type === 'file') {
