@@ -6,6 +6,7 @@ import {
   readIeeeJournalBrowserPreferences,
 } from '../services/ieee-xplore.service.js'
 import { temporaryPdfService } from '../services/temporary-pdf.service.js'
+import { LocalSearchQueryError } from '../services/local-search-query.js'
 import type { IeeeSearchMode, IeeeSearchSort, PaperReferenceInput } from '@yarc/shared'
 
 const search = new Hono()
@@ -124,6 +125,9 @@ search.get('/', async (c) => {
   } catch (err) {
     if (err instanceof IeeeXploreError) {
       return c.json({ error: { code: err.code, message: err.message } }, err.status as any)
+    }
+    if (err instanceof LocalSearchQueryError) {
+      return c.json({ error: { code: err.code, message: err.message } }, 400)
     }
     return c.json(
       { error: { code: 'SEARCH_ERROR', message: (err as Error).message } },

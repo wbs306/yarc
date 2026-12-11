@@ -70,6 +70,7 @@ const query = ref('')
 const loading = ref(false)
 const results = ref<SearchResult[]>([])
 const total = ref(0)
+const searchError = ref('')
 const page = ref(1)
 const pageSize = computed(() => prefs.searchPageSize)
 const searchInput = ref<HTMLInputElement>()
@@ -186,6 +187,7 @@ const search = async () => {
   isExpanded.value = true
   
   loading.value = true
+  searchError.value = ''
   try {
     const params = new URLSearchParams({
       q: query.value,
@@ -205,6 +207,7 @@ const search = async () => {
     
     const res = await fetch(`/api/search?${params}`)
     const data = await res.json()
+    if (!res.ok) throw new Error(data?.error?.message || `搜索失败（HTTP ${res.status}）`)
     
     results.value = data.papers || []
     total.value = data.total || 0
@@ -212,6 +215,7 @@ const search = async () => {
     expandedAbstracts.value.clear()
   } catch (err) {
     console.error('Search failed:', err)
+    searchError.value = (err as Error).message || '搜索失败'
     results.value = []
     total.value = 0
   } finally {
@@ -280,6 +284,7 @@ const handleKeydown = (e: KeyboardEvent) => {
       query.value = ''
       results.value = []
       total.value = 0
+      searchError.value = ''
     } else if (props.embedded) {
       emit('dismiss')
     } else {
@@ -1039,8 +1044,8 @@ onUnmounted(() => {
 
       <div v-else-if="query && !loading && results.length === 0" class="empty-state">
         <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" opacity="0.4"><circle cx="11" cy="11" r="8"/><path d="M21 21l-4.35-4.35"/></svg>
-        <p>未找到相关论文</p>
-        <span>尝试不同的关键词或调整筛选条件</span>
+        <p>{{ searchError ? '搜索失败' : '未找到相关论文' }}</p>
+        <span>{{ searchError || '尝试不同的关键词或调整筛选条件' }}</span>
       </div>
 
       <div v-else-if="loading && results.length === 0" class="loading-state">

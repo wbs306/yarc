@@ -1,6 +1,7 @@
 import { prisma as defaultPrisma } from '@yarc/db'
 import { resolve } from 'node:path'
 import { searchService } from './search.service.js'
+import { LocalSearchQueryError } from './local-search-query.js'
 import { searchCategoryService } from './search-category.service.js'
 import { ieeeXploreService } from './ieee-xplore.service.js'
 import { temporaryPdfService as builtinTemporaryPdfService, type TemporaryPdfDocument, type TemporaryPdfService } from './temporary-pdf.service.js'
@@ -533,6 +534,11 @@ export function createYarcLibraryTools(cwd?: string, remote?: RemoteToolContext,
 
           return { content: [{ type: 'text' as const, text: `Unsupported yarc_search_papers action: ${action}` }], isError: true, details: {} }
         } catch (err) {
+          // Query syntax errors only echo the caller's own query, so they stay
+          // visible to remote callers that otherwise get no internal details.
+          if (err instanceof LocalSearchQueryError) {
+            return { content: [{ type: 'text' as const, text: `Invalid local search query: ${err.message}` }], isError: true, details: { code: err.code } }
+          }
           return { content: [{ type: 'text' as const, text: `yarc_search_papers ${params.action || 'search'} failed${errorSuffix(err)}` }], isError: true, details: {} }
         }
       },

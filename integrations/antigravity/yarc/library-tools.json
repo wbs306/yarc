@@ -15,7 +15,7 @@
           ],
           "description": "Action: search, abstract, preview, or import. Defaults to search."
         },
-        "query": {"type":"string","description":"Search query for action=search"},
+        "query": {"type":"string","description":"Search query for action=search. For source=local, uppercase AND/OR/NOT, parentheses, and double-quoted phrases form a boolean query (consecutive bare words are one contiguous phrase); without them the whole query is matched as one substring."},
         "source": {
           "anyOf": [
             {"type":"string","const":"local"},

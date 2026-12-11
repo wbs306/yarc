@@ -13,6 +13,11 @@ import {
 import { cleanSnippetForDisplay } from '../lib/text-cleaning.js'
 import { embeddingService } from './embedding.service.js'
 import {
+  parseLocalBooleanQuery,
+  positiveLocalSearchTerms,
+  type LocalSearchQueryNode,
+} from './local-search-query.js'
+import {
   getIeeeSessionCookieJar,
   ieeeXploreService,
   readIeeeJournalBrowserPreferences,
@@ -685,7 +690,11 @@ export class SearchService {
     paperId?: string
   ): Promise<SearchResponse> {
     const normalizedField = field || 'all'
-    const shouldUseVector = normalizedField === 'all' || normalizedField === 'abstract'
+    // Boolean queries are evaluated exactly by the keyword branch. Embedding the
+    // raw expression would add semantic hits that ignore AND/NOT. Parsing here
+    // also rejects malformed syntax before spending an embedding request.
+    const isBooleanQuery = parseLocalBooleanQuery(query) !== null
+    const shouldUseVector = !isBooleanQuery && (normalizedField === 'all' || normalizedField === 'abstract')
     const responses: SearchResponse[] = []
 
     if (shouldUseVector) {
@@ -738,65 +747,72 @@ export class SearchService {
     paperId?: string,
     options?: { includeSnippets?: boolean }
   ): Promise<SearchResponse> {
-    const pattern = `%${query}%`
-    const compactPattern = `%${query.replace(/\s+/g, '')}%`
-    const year = Number(query)
-    const clauses: string[] = []
+    // `null` means no boolean syntax: keep the legacy whole-string match.
+    // Malformed boolean syntax throws LocalSearchQueryError.
+    const booleanQuery = parseLocalBooleanQuery(query)
     const values: unknown[] = []
+    const bind = (value: unknown) => `$${values.push(value)}`
 
-    const addClause = (sql: string, ...params: unknown[]) => {
-      let paramIndex = 0
-      clauses.push(sql.replace(/\?/g, () => {
-        values.push(params[paramIndex++])
-        return `$${values.length}`
-      }))
-    }
+    // Conditions for one term over the selected fields; any of them matches.
+    const termConditions = (term: string) => {
+      const pattern = `%${term}%`
+      const compactPattern = `%${term.replace(/\s+/g, '')}%`
+      const year = Number(term)
+      const conditions: string[] = []
 
-    if (field === 'all' || field === 'title') {
-      addClause(`p.title ILIKE ?`, pattern)
-    }
-    if (field === 'all' || field === 'author') {
-      addClause(
-        `EXISTS (
+      if (field === 'all' || field === 'title') {
+        conditions.push(`p.title ILIKE ${bind(pattern)}`)
+      }
+      if (field === 'all' || field === 'author') {
+        conditions.push(`EXISTS (
           SELECT 1
           FROM unnest(p.authors) AS author
-          WHERE replace(lower(author), ' ', '') LIKE lower(?)
-             OR author ILIKE ?
-        )`,
-        compactPattern,
-        pattern
-      )
-    }
-    if (field === 'all' || field === 'abstract') {
-      addClause(`p.abstract ILIKE ?`, pattern)
-      addClause(
-        `EXISTS (
+          WHERE replace(lower(author), ' ', '') LIKE lower(${bind(compactPattern)})
+             OR author ILIKE ${bind(pattern)}
+        )`)
+      }
+      if (field === 'all' || field === 'abstract') {
+        conditions.push(`p.abstract ILIKE ${bind(pattern)}`)
+        conditions.push(`EXISTS (
           SELECT 1
           FROM paper_chunks pc
           WHERE pc.paper_id = p.id
-            AND pc.content ILIKE ?
-        )`,
-        pattern
-      )
-    }
-    if ((field === 'all' || field === 'year') && Number.isInteger(year)) {
-      addClause(`p.year = ?`, year)
-    }
-    if (field === 'all' || field === 'journal' || field === 'venue') {
-      addClause(`(p.metadata->>'journal' ILIKE ? OR p.metadata->>'venue' ILIKE ?)`, pattern, pattern)
+            AND pc.content ILIKE ${bind(pattern)}
+        )`)
+      }
+      if ((field === 'all' || field === 'year') && Number.isInteger(year)) {
+        conditions.push(`p.year = ${bind(year)}`)
+      }
+      if (field === 'all' || field === 'journal' || field === 'venue') {
+        conditions.push(`(p.metadata->>'journal' ILIKE ${bind(pattern)} OR p.metadata->>'venue' ILIKE ${bind(pattern)})`)
+      }
+
+      if (conditions.length === 0) {
+        conditions.push(`p.title ILIKE ${bind(pattern)}`)
+      }
+      return conditions
     }
 
-    if (clauses.length === 0) {
-      addClause(`p.title ILIKE ?`, pattern)
+    const compileBoolean = (node: LocalSearchQueryNode): string => {
+      switch (node.type) {
+        case 'term':
+          // A term matches when any selected field matches. COALESCE turns
+          // NULL columns into false so NOT does not drop those papers.
+          return `COALESCE((${termConditions(node.value).join(' OR ')}), false)`
+        case 'not':
+          return `(NOT ${compileBoolean(node.operand)})`
+        default:
+          return `(${compileBoolean(node.left)} ${node.type === 'and' ? 'AND' : 'OR'} ${compileBoolean(node.right)})`
+      }
     }
 
+    const matchSql = booleanQuery ? compileBoolean(booleanQuery) : termConditions(query).join(' OR ')
     const whereSql = paperId
-      ? `(${clauses.join(' OR ')}) AND p.id = $${values.push(paperId)}::uuid`
-      : clauses.join(' OR ')
+      ? `(${matchSql}) AND p.id = ${bind(paperId)}::uuid`
+      : matchSql
 
-    values.push(limit, offset)
-    const limitParam = values.length - 1
-    const offsetParam = values.length
+    const limitParam = bind(limit)
+    const offsetParam = bind(offset)
 
     const papers = await prisma.$queryRawUnsafe<any[]>(
       `
@@ -808,19 +824,25 @@ export class SearchService {
       FROM papers p
       WHERE ${whereSql}
       ORDER BY p.created_at DESC
-      LIMIT $${limitParam}
-      OFFSET $${offsetParam}
+      LIMIT ${limitParam}
+      OFFSET ${offsetParam}
       `,
       ...values
     )
     const total = papers[0]?.__total || 0
-    const snippets = options?.includeSnippets === false ? undefined : await this.getLocalPaperSnippets(papers.map((p) => p.id), pattern)
-    const normalizedQuery = normalizeForSearch(query)
+    // Snippets and title ranking use the terms a match must contain; negated
+    // terms would point at text the user excluded.
+    const highlightTerms = booleanQuery ? [...new Set(positiveLocalSearchTerms(booleanQuery))] : [query]
+    const snippets = options?.includeSnippets === false
+      ? undefined
+      : await this.getLocalPaperSnippets(papers.map((p) => p.id), highlightTerms.map(term => `%${term}%`))
+    const normalizedTerms = highlightTerms.map(normalizeForSearch)
 
     return {
       papers: papers.map((p) => {
         const snippet = snippets?.get(p.id)
-        const titleMatches = normalizeForSearch(p.title).includes(normalizedQuery)
+        const normalizedTitle = normalizeForSearch(p.title)
+        const titleMatches = normalizedTerms.some(term => normalizedTitle.includes(term))
         return {
           id: p.id,
           paperId: p.id,
@@ -846,7 +868,7 @@ export class SearchService {
 
   private async getLocalPaperSnippets(
     paperIds: string[],
-    pattern: string
+    patterns: string[]
   ): Promise<Map<string, { content: string; pageNumber: number | null; matched: boolean }>> {
     if (paperIds.length === 0) return new Map()
 
@@ -861,17 +883,17 @@ export class SearchService {
         pc.paper_id::text AS "paperId",
         pc.content,
         pc.page_number AS "pageNumber",
-        (pc.content ILIKE $2) AS matched
+        (pc.content ILIKE ANY($2::text[])) AS matched
       FROM paper_chunks pc
       WHERE pc.paper_id::text = ANY($1)
       ORDER BY
         pc.paper_id,
-        CASE WHEN pc.content ILIKE $2 THEN 0 ELSE 1 END,
+        CASE WHEN pc.content ILIKE ANY($2::text[]) THEN 0 ELSE 1 END,
         pc.chunk_index NULLS LAST,
         pc.created_at ASC
       `,
       paperIds,
-      pattern
+      patterns
     )
 
     return new Map(rows.map((row) => [row.paperId, {
