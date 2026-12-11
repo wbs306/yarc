@@ -345,7 +345,7 @@ GET    /api/events
 - **IEEE Xplore**：直接调用 IEEE Xplore API，需要 `IEEE_API_KEY`。
 - **Semantic Scholar**：直接调用 Semantic Scholar Graph API，`SEMANTIC_SCHOLAR_API_KEY` 可选。
 
-上传或重新解析 PDF 后，后台任务会触发解析、分块和向量化；向量搜索依赖 `paper_chunks.embedding` 已生成。
+上传或重新解析 PDF 后，后台任务会触发解析、分块和向量化；向量搜索依赖 `paper_chunks.embedding` 已生成。Embedding 客户端优先请求 Base64 Float32，仍接受 JSON 数值数组；服务明确拒绝编码参数时，会退回不带该参数的请求。两种响应都按 `EMBEDDING_DIMENSIONS` 保留一致的向量前缀，传输格式变化不需要重建向量索引。
 
 ## 数据库
 
