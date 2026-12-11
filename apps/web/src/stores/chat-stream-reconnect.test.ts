@@ -535,3 +535,190 @@ test('conversation history renders before slow model settings without attaching 
   assert.equal(store.reasoningEffort, 'high')
   assert.equal(calls.some(url => url.endsWith('/streaming-message')), true)
 })
+
+// ── Replaying a long buffered run ────────────────────────────────────────────
+
+const longRunEvents = (assistants: number, deltasPerTool: number) => {
+  const events: any[] = []
+  let sequence = 0
+  const push = (event: object) => events.push({ ...event, eventSequence: ++sequence })
+  for (let turn = 0; turn < assistants; turn++) {
+    const id = turn === 0 ? 'stream-long' : `continuation-${turn}`
+    const fields = { conversationId: 'busy', branchId: 'main', assistantMessageId: id, runGroupId: 'run-long' }
+    push({ type: 'assistant_message_start', messageId: id, runGroupId: 'run-long', conversationId: 'busy', branchId: 'main' })
+    push({ type: 'thinking', content: `plan ${turn}`, ...fields })
+    for (let chunk = 0; chunk < deltasPerTool; chunk++) {
+      push({ type: 'tool_call_delta', toolCallId: `call-${turn}`, toolName: 'write', inputDelta: `p${chunk}`, ...fields })
+    }
+    push({ type: 'pi_assistant_entry', conversationId: 'busy', messageId: id, entryId: `entry-${turn}`, sessionFile: 'session.jsonl' })
+    push({ type: 'tool_call', toolCallId: `call-${turn}`, toolName: 'write', input: JSON.stringify({ path: `file-${turn}.md` }), ...fields })
+    push({ type: 'tool_result', toolCallId: `call-${turn}`, result: `saved ${turn}`, ...fields })
+  }
+  return events
+}
+
+const mockLongRunConversation = (t: TestContext, events: any[]) => {
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = String(input)
+    if (url.endsWith('/model-settings')) return json({ model: 'provider/a', modelSettings: { model: 'provider/a', reasoningEffort: 'off' } })
+    if (url === '/api/conversations/busy/messages') return json({ messages: [
+      { id: 'history-user', role: 'user', content: 'Earlier question' },
+      { id: 'history-assistant', role: 'assistant', content: 'Earlier answer' },
+    ] })
+    if (url === '/api/conversations/other/messages') return json({ messages: [{ id: 'other-history', role: 'user', content: 'Other conversation' }] })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
+    if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
+    if (url === '/api/conversations/busy/streaming-message') return json({
+      message: { id: 'stream-long', conversationId: 'busy', branchId: 'main', role: 'assistant', content: '', toolCalls: null, metadata: { pending: true }, createdAt: '2026-01-01T00:00:00.000Z' },
+      events,
+    })
+    if (url === '/api/conversations/other/streaming-message') return json({ message: null })
+    throw new Error(`Unexpected API call: ${url}`)
+  })
+}
+
+// Make every clock check exceed the slice budget and count the yields.
+const forceReplaySlices = (t: TestContext, onYield?: (count: number) => void) => {
+  let clock = 0
+  let yields = 0
+  t.mock.method(performance, 'now', () => { clock += 30; return clock })
+  Object.defineProperty(globalThis, 'scheduler', {
+    configurable: true,
+    value: { yield: () => new Promise<void>(resolve => { yields++; onYield?.(yields); setImmediate(resolve) }) },
+  })
+  t.after(() => { delete (globalThis as { scheduler?: unknown }).scheduler })
+  return () => yields
+}
+
+const displayState = (messages: readonly any[]) => messages.map(({ createdAt: _createdAt, ...message }) => JSON.parse(JSON.stringify(message)))
+
+test('a long multi-assistant replay is applied in slices and matches a single pass', async t => {
+  const events = longRunEvents(30, 40)
+  const lastSequence = events.at(-1).eventSequence
+
+  setupBrowser()
+  MockWebSocket.instances = []
+  mockLongRunConversation(t, events)
+  const singlePass = useChatStore(createPinia())
+  await singlePass.selectConversation('busy')
+
+  const assistants = singlePass.messages.filter(message => message.role === 'assistant')
+  assert.deepEqual(singlePass.messages.map(message => message.id), [
+    'history-user', 'history-assistant', ...Array.from({ length: 30 }, (_, turn) => `entry-${turn}`),
+  ])
+  for (const [turn, assistant] of assistants.slice(1).entries()) {
+    // The streamed argument text is replaced by the complete input.
+    assert.deepEqual(assistant.toolCalls, [{ id: `call-${turn}`, name: 'write', input: { path: `file-${turn}.md` }, result: `saved ${turn}` }])
+    assert.deepEqual(assistant.metadata.segments, [{ type: 'thinking', text: `plan ${turn}` }, { type: 'tool', toolCallId: `call-${turn}` }])
+    assert.equal(assistant.metadata.pending, false)
+  }
+  assert.equal(singlePass.isStreaming, true)
+  MockWebSocket.instances[0].open()
+  assert.equal(JSON.parse(MockWebSocket.instances[0].sent[0]).afterSequence, lastSequence)
+
+  MockWebSocket.instances = []
+  const yields = forceReplaySlices(t)
+  const sliced = useChatStore(createPinia())
+  await sliced.selectConversation('busy')
+
+  assert.ok(yields() > 10, `expected the replay to yield repeatedly, got ${yields()}`)
+  assert.deepEqual(displayState(sliced.messages), displayState(singlePass.messages))
+  assert.equal(sliced.isStreaming, true)
+  assert.equal(MockWebSocket.instances.length, 1)
+  MockWebSocket.instances[0].open()
+  assert.deepEqual(JSON.parse(MockWebSocket.instances[0].sent[0]), { type: 'attach', messageId: 'stream-long', afterSequence: lastSequence })
+})
+
+test('switching conversations in the middle of a long replay abandons it cleanly', async t => {
+  setupBrowser()
+  MockWebSocket.instances = []
+  mockLongRunConversation(t, longRunEvents(30, 40))
+  const store = useChatStore(createPinia())
+  let switched: Promise<void> | undefined
+  const yields = forceReplaySlices(t, count => {
+    if (count === 3) switched = store.selectConversation('other')
+  })
+
+  await store.selectConversation('busy')
+  await switched
+
+  assert.ok(switched, 'the switch must have happened during the replay')
+  assert.ok(yields() >= 3)
+  assert.equal(store.currentConvId, 'other')
+  assert.deepEqual(store.messages.map(message => message.id), ['other-history'])
+  assert.equal(store.isStreaming, false)
+  assert.equal(store.streamingContent, '')
+  // The abandoned replay neither opened a socket nor scheduled a retry.
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(MockWebSocket.instances.length, 0)
+
+  // Returning to the busy conversation replays the run from the beginning.
+  await store.selectConversation('busy')
+  assert.equal(store.messages.filter(message => message.role === 'assistant').length, 31)
+  assert.equal(store.isStreaming, true)
+  assert.equal(MockWebSocket.instances.length, 1)
+})
+
+test('argument deltas emptied by the server still place the tool card before later text', async t => {
+  setupBrowser()
+  MockWebSocket.instances = []
+  const fields = { conversationId: 'busy', branchId: 'main', assistantMessageId: 'stream-long', runGroupId: 'run-long' }
+  mockLongRunConversation(t, [
+    { type: 'assistant_message_start', messageId: 'stream-long', runGroupId: 'run-long', conversationId: 'busy', branchId: 'main', eventSequence: 1 },
+    { type: 'tool_call_delta', toolCallId: 'call-1', toolName: 'write', inputDelta: '', ...fields, eventSequence: 9 },
+    { type: 'text', content: 'Saved the file.', ...fields, eventSequence: 10 },
+    { type: 'tool_call', toolCallId: 'call-1', toolName: 'write', input: '{"path":"a.md"}', ...fields, eventSequence: 11 },
+  ])
+  const store = useChatStore(createPinia())
+  await store.selectConversation('busy')
+
+  const assistant = store.messages.at(-1)!
+  assert.deepEqual(assistant.metadata.segments, [{ type: 'tool', toolCallId: 'call-1' }, { type: 'text', text: 'Saved the file.' }])
+  assert.deepEqual(assistant.toolCalls, [{ id: 'call-1', name: 'write', input: { path: 'a.md' } }])
+})
+
+test('a failed stop request in the middle of a long replay releases the stream and reconnects', async t => {
+  setupBrowser()
+  MockWebSocket.instances = []
+  const events = longRunEvents(30, 40)
+  let probes = 0
+  t.mock.method(globalThis, 'fetch', async input => {
+    const url = String(input)
+    if (url.endsWith('/model-settings')) return json({ model: 'provider/a', modelSettings: { model: 'provider/a', reasoningEffort: 'off' } })
+    if (url.endsWith('/messages')) return json({ messages: [] })
+    if (url.endsWith('/context-usage')) return json({ contextUsage: null })
+    if (url.includes('/agent-interactions/runtime/')) return json({ runtime: { commands: [], state: 'running', surfaces: [], uiEvents: [] } })
+    if (url.endsWith('/streaming-message')) {
+      probes++
+      return json({
+        message: { id: 'stream-long', conversationId: 'busy', branchId: 'main', role: 'assistant', content: '', toolCalls: null, metadata: { pending: true }, createdAt: '2026-01-01T00:00:00.000Z' },
+        events,
+      })
+    }
+    if (url.endsWith('/stop')) return new Response(JSON.stringify({ error: { message: 'stop failed' } }), { status: 500 })
+    throw new Error(`Unexpected API call: ${url}`)
+  })
+  const store = useChatStore(createPinia())
+  let stopped: Promise<void> | undefined
+  const yields = forceReplaySlices(t, count => {
+    if (count === 3) stopped = store.stopStreaming()
+  })
+
+  await store.selectConversation('busy')
+  await stopped
+
+  // The interrupted replay opened no socket and no longer blocks the composer.
+  assert.equal(store.isStreaming, false)
+  assert.equal(store.chatError, 'stop failed')
+  assert.equal(MockWebSocket.instances.length, 0)
+  assert.equal(probes, 1)
+  const yieldsBeforeReconnect = yields()
+
+  // Like a closed socket, it reconnects once and replays the run completely.
+  await new Promise(resolve => setTimeout(resolve, 1700))
+  assert.equal(probes, 2)
+  assert.ok(yields() > yieldsBeforeReconnect)
+  assert.equal(store.isStreaming, true)
+  assert.equal(MockWebSocket.instances.length, 1)
+  assert.deepEqual(store.messages.map(message => message.id), Array.from({ length: 30 }, (_, turn) => `entry-${turn}`))
+})

@@ -378,6 +378,8 @@ Web 对话的 Pi Extension 由长生命周期 Runtime Worker 承载。每个活�
 
 浏览器刷新或切换对话只 detach WebSocket subscriber，后台 Runtime 和 StreamBuffer 继续生成。Pi package 安装、更新、启用、禁用或卸载后会重建空闲 Worker；正在生成的 Worker 在 settled 后重建，以清除 Extension module cache。Web 对话的模型和思考级别按 conversation 保存，不会因 `AgentSession.setModel()` 或 `setThinkingLevel()` 改写全局 `settings.json` 默认值；默认值仅由设置页显式修改。`pi-context` 的 `/acm` 启用标记会在同一 API 进程内的 Runtime 重建后自动恢复；API 完全重启后需要重新执行 `/acm`。
 
+页面重连（刷新、切回对话）时先用 `GET /api/conversations/:id/streaming-message` 取回本次运行的重放日志，再从其末尾序号接入 WebSocket。重放日志只存在于 API 内存（`lib/stream-buffer.ts`），与 Pi JSONL 和崩溃恢复日志无关；为了不让长时间运行拖慢重连，它只保留恢复界面所需的内容：相邻的正文、思考和工具参数增量合并为一条；工具的完整参数到达（`tool_call`）后，此前流式传输的参数增量被清空，只留占位以保持工具卡片的位置；终端界面（`agent_ui_tui_output`）每个 surface 只保留最新一帧。在线订阅者仍逐条收到全部事件。响应超过约 2 MB 时，API 日志按事件类型记录条数和大小（不含内容）。前端（`stores/chat.ts` 的 `attachStream`）按约 24 ms 一片应用重放事件，片间让出主线程；期间切换对话会放弃这次重放。
+
 ### MinerU 与 llama.cpp 生命周期
 
 MinerU 和 llama.cpp 默认由外部进程管理，YARC 只调用其 HTTP API。配置按需启动后，`ModelServiceManager` 会在请求进入 pending queue 时先检查健康地址；健康服务已存在时，若没有显式 `stopCommand` 则视为外部所有，不会由 YARC 停止；配置了 `stopCommand` 则表示明确允许管理器接管该 supervisor-managed 服务。健康检查失败时执行配置的启动命令，等待服务健康后继续请求。只有 pending queue 和活动 lease 都为空，且持续空闲达到 TTL 后，才执行停止命令；没有配置停止命令时，才回收由本进程直接启动的进程组。API 关闭时也会释放由本进程创建或启动命令声明接管的服务。

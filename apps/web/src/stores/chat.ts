@@ -4,6 +4,7 @@ import { useApi } from '@/composables/useApi'
 import { createClientId } from '@/lib/id'
 import { notifyInBackground } from '@/lib/desktop-notifications'
 import { STREAM_DRAIN_MS, safeRevealEnd, streamRevealCount } from '@/lib/stream-pacing'
+import { yieldToMain } from '@/lib/yield-to-main'
 import { parseChatFileReferences, type ChatFileReferences, type ChatThinkingLevel, type ConversationModelSettings, type CurrentChatResource, type PiExtensionCommandInfo, type PiTuiSurfaceState, type ThinkingLevel } from '@yarc/shared'
 
 type ReferenceCheck = (refs: ChatFileReferences, projectId: string | null, stillCurrent: () => boolean) => Promise<false | { currentResource?: CurrentChatResource }>
@@ -29,6 +30,10 @@ interface ConversationHistoryPreload {
  * message cache still carry this constant view id.
  */
 export const SESSION_VIEW_ID = 'main'
+// Replaying a buffered run on reconnect: the longest stretch of main-thread
+// work before yielding to the page, and how often the clock is consulted.
+const REPLAY_SLICE_MS = 24
+const REPLAY_SLICE_CHECK_EVENTS = 64
 export type AgentInteractionKind = 'confirm' | 'select' | 'input' | 'editor' | 'questionnaire' | 'notification'
 export interface AgentInteractionRequest {
   type: 'agent_interaction_request'
@@ -1677,6 +1682,12 @@ export const useChatStore = defineStore('chat', () => {
     scheduleTextReveal(id, m, c, q)
   }
 
+  // Streamed events arrive in long runs for one assistant message (a token or
+  // a tool-argument chunk each). Scanning the conversation for every event made
+  // replaying a long run quadratic, so remember where the last one was found.
+  // The position is only a hint: it is checked against the message id on every
+  // use, which stays correct when messages are replaced, removed or reloaded.
+  let eventAssistantIndex = -1
   const resolveEventAssistant = (d: any, fallback: Message, convId: string): Message => {
     const rawMessageId = typeof d.assistantMessageId === 'string'
       ? d.assistantMessageId
@@ -1688,7 +1699,11 @@ export const useChatStore = defineStore('chat', () => {
 
     const branchId = d.branchId || fallback.branchId || currentBranchId.value || ''
     const branch = ensureBranchMessages(branchId)
-    let target = branch.find(message => message.id === messageId)
+    const hinted = branch[eventAssistantIndex]
+    if (hinted?.id === messageId) return hinted
+    const index = branch.findIndex(message => message.id === messageId)
+    eventAssistantIndex = index >= 0 ? index : branch.length
+    let target = index >= 0 ? branch[index] : undefined
     if (!target) {
       target = {
         id: messageId,
@@ -1985,30 +2000,9 @@ export const useChatStore = defineStore('chat', () => {
       msgRef = branchCache.value.get(bid)!.find(message => message.id === sm.id) || msgRef
     }
 
-    // Hydrate everything already buffered in one synchronous pass, then attach
-    // after that cursor. Only genuinely new deltas use the typing animation.
-    let replaySequence = 0
-    let streamFailed = false
-    let hasAnswerText = false
-    if (convId === currentConvId.value) streamingContent.value = ''
-    for (const event of replayEvents) {
-      replaySequence = Math.max(replaySequence, Number(event?.eventSequence || 0))
-      // Advance the cursor even for discarded old-path messages; otherwise
-      // attaching the socket would replay them again below the compact summary.
-      if (isExcludedEvent(event)) continue
-      if (event?.type === 'pi_user_entry') {
-        applyPiUserEntry(event, bid)
-      } else if (event?.type === 'pi_assistant_entry') {
-        msgRef = applyPiAssistantEntry(event, bid, msgRef)
-      } else {
-        if (event?.type === 'error') streamFailed = true
-        if (event?.type === 'text' && event.content) hasAnswerText = true
-        applyEvent(event, msgRef, convId, { immediateText: true, replay: true })
-      }
-    }
-    if (replaySequence > 0) streamEventSequences.set(sm.id, replaySequence)
-    else streamEventSequences.delete(sm.id)
-
+    // Own the conversation's stream before hydrating: a long replay is applied
+    // in slices, and between slices the user can switch conversations, stop the
+    // run or trigger another attach. Each of those must see this attach.
     const attachToken = beginStreamConnection(convId)
     markActive(convId, sm.id)
 
@@ -2018,6 +2012,64 @@ export const useChatStore = defineStore('chat', () => {
     const clearAttachController = () => {
       if (abortControllers.get(convId) === attachAbort) abortControllers.delete(convId)
     }
+    const ownsReplay = () => !attachAbort.signal.aborted
+      && ownsStreamConnection(convId, attachToken)
+      && currentConvId.value === convId
+      && activeStreams.get(convId) === sm.id
+    // Release the claim made above. A conversation switch has already taken
+    // the connection over and needs nothing more. An interruption that left it
+    // with this attach (the socket's abort signal, as after a failed stop
+    // request) reconnects like a closed socket does, unless a reconnect is
+    // already pending. A replay that threw never retries: it would fail the
+    // same way and download the whole run again each time.
+    const abandonReplay = (reconnect: boolean) => {
+      clearAttachController()
+      if (!ownsStreamConnection(convId, attachToken)) return false
+      invalidateStreamConnection(convId)
+      markInactive(convId, sm.id)
+      if (reconnect && currentConvId.value === convId && !streamReconnectTimers.has(convId)) {
+        scheduleStreamReconnect(convId, 1500)
+      }
+      return false
+    }
+
+    // Hydrate everything already buffered, then attach after that cursor. Only
+    // genuinely new deltas use the typing animation. A short replay is applied
+    // in one pass; a long one yields to the page every REPLAY_SLICE_MS so the
+    // tab keeps painting and answering input instead of freezing.
+    let replaySequence = 0
+    let streamFailed = false
+    let hasAnswerText = false
+    if (convId === currentConvId.value) streamingContent.value = ''
+    try {
+      let sliceStart = performance.now()
+      for (let index = 0; index < replayEvents.length; index++) {
+        if (index > 0 && index % REPLAY_SLICE_CHECK_EVENTS === 0 && performance.now() - sliceStart >= REPLAY_SLICE_MS) {
+          await yieldToMain()
+          if (!ownsReplay()) return abandonReplay(true)
+          sliceStart = performance.now()
+        }
+        const event = replayEvents[index]
+        replaySequence = Math.max(replaySequence, Number(event?.eventSequence || 0))
+        // Advance the cursor even for discarded old-path messages; otherwise
+        // attaching the socket would replay them again below the compact summary.
+        if (isExcludedEvent(event)) continue
+        if (event?.type === 'pi_user_entry') {
+          applyPiUserEntry(event, bid)
+        } else if (event?.type === 'pi_assistant_entry') {
+          msgRef = applyPiAssistantEntry(event, bid, msgRef)
+        } else {
+          if (event?.type === 'error') streamFailed = true
+          if (event?.type === 'text' && event.content) hasAnswerText = true
+          applyEvent(event, msgRef, convId, { immediateText: true, replay: true })
+        }
+      }
+    } catch (err) {
+      abandonReplay(false)
+      throw err
+    }
+    if (replaySequence > 0) streamEventSequences.set(sm.id, replaySequence)
+    else streamEventSequences.delete(sm.id)
 
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:'
     const ws = new WebSocket(`${proto}//${location.host}/api/chat?conversation_id=${convId}`)

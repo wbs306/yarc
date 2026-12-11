@@ -5,6 +5,7 @@ import { ConversationEntryError, piConversationService } from '../services/pi-co
 import { CONVERSATION_SESSION_KEY } from '../services/pi-session-store.js'
 import { piService } from '../services/pi.service.js'
 import { streamBuffer } from '../lib/stream-buffer-singleton.js'
+import { summarizeReplay } from '../lib/stream-buffer.js'
 import { streamingRegistry } from '../lib/streaming-registry.js'
 import { chatStreamControl } from '../lib/chat-stream-control.js'
 import { agentInteractionRegistry } from '../lib/agent-interaction-registry.js'
@@ -14,6 +15,9 @@ import { AppError } from '../lib/errors.js'
 import type { ChatEvent } from '@yarc/shared'
 
 const conversations = new Hono()
+
+/** Replay responses above this size are logged with a per-event-type breakdown. */
+const LARGE_REPLAY_CHARS = 2_000_000
 
 conversations.get('/', async (c) => {
   const projectId = c.req.query('projectId')
@@ -211,13 +215,20 @@ conversations.get('/:id/streaming-message', async (c) => {
     // snapshot is already on disk, even if the producer continues meanwhile.
     const events = streamBuffer.getEvents(activeStream.messageId)
     const replayState = await piConversationService.getStreamReplayState(id, events)
-    return c.json({
+    // Serialized here (instead of c.json) to learn the size without a second
+    // pass. A reconnecting page downloads and applies all of it, so an
+    // unusually large replay is reported by event type (sizes only).
+    const body = JSON.stringify({
       message,
       userMessage: bufferedStream.userMessage || null,
       events,
       ...replayState,
       fromBuffer: true,
     })
+    if (body.length >= LARGE_REPLAY_CHARS) {
+      console.warn(`[Conversations] Large stream replay for ${id}: ${(body.length / 1e6).toFixed(1)}MB, ${events.length} events (${summarizeReplay(events)})`)
+    }
+    return c.body(body, 200, { 'Content-Type': 'application/json' })
   }
   return c.json({ message: null })
 })

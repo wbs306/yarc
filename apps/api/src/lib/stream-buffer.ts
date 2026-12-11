@@ -2,7 +2,13 @@
  * In-memory buffer for active stream events.
  *
  * - Events are written here during streaming (fast, no DB round-trips).
- * - Adjacent text/thinking deltas are coalesced into one replay event.
+ * - Adjacent text/thinking/tool-argument deltas are coalesced into one replay
+ *   event. Live subscribers still receive every delta.
+ * - Once a tool call's complete input arrives (tool_call), the argument deltas
+ *   streamed before it are emptied in the replay log, so a reconnecting page
+ *   does not download the same arguments twice.
+ * - A terminal-surface snapshot (agent_ui_tui_output) replaces the previous
+ *   snapshot of the same surface: each one is a complete screen.
  * - tool_call and citation events are stored immediately.
  * - done is emitted only by complete()/fail() after final persistence.
  * - The crash journal is persisted only when its recovery state changes
@@ -64,13 +70,39 @@ export type FlushFn = (
 
 type StreamSubscriber = (event: unknown) => void
 
-// Fields that decide which assistant message and segment a delta lands in.
-// Two deltas can merge only when all of them match.
-const DELTA_IDENTITY_KEYS = ['type', 'assistantMessageId', 'conversationId', 'branchId', 'runGroupId'] as const
+// Fields that decide which assistant message, segment and tool call a delta
+// lands in. Two deltas can merge only when all of them match.
+const DELTA_IDENTITY_KEYS = ['type', 'assistantMessageId', 'conversationId', 'branchId', 'runGroupId', 'toolCallId'] as const
 
-const isDeltaEvent = (event: unknown): boolean => {
-  const type = (event as any)?.type
-  return (type === 'text' || type === 'thinking') && typeof (event as any).content === 'string'
+type DeltaField = 'content' | 'inputDelta'
+type StoredEvent = Record<string, unknown> & { eventSequence?: number }
+
+/** The field a streamed delta accumulates in, or null for any other event. */
+const deltaField = (event: unknown): DeltaField | null => {
+  const value = event as any
+  if ((value?.type === 'text' || value?.type === 'thinking') && typeof value.content === 'string') return 'content'
+  if (value?.type === 'tool_call_delta' && typeof value.inputDelta === 'string' && typeof value.toolCallId === 'string') return 'inputDelta'
+  return null
+}
+
+/**
+ * Per-type event counts and serialized sizes of a replay, largest first.
+ * Reports sizes only, never content; used to explain an unusually large replay.
+ */
+export const summarizeReplay = (events: readonly unknown[], limit = 6): string => {
+  const totals = new Map<string, { count: number; bytes: number }>()
+  for (const event of events) {
+    const type = String((event as any)?.type || 'unknown')
+    const total = totals.get(type) || { count: 0, bytes: 0 }
+    total.count += 1
+    total.bytes += JSON.stringify(event)?.length || 0
+    totals.set(type, total)
+  }
+  return [...totals]
+    .sort((a, b) => b[1].bytes - a[1].bytes)
+    .slice(0, limit)
+    .map(([type, { count, bytes }]) => `${type} x${count} ${Math.round(bytes / 1024)}KB`)
+    .join(', ')
 }
 
 export class StreamBuffer {
@@ -84,6 +116,11 @@ export class StreamBuffer {
   // Per-delta sequence offsets inside a coalesced event. Kept outside the
   // event so it is not serialized into replay responses or the journal.
   private deltaParts = new WeakMap<object, Array<{ sequence: number; offset: number }>>()
+  // Stored argument deltas of tool calls whose complete input has not arrived
+  // yet, by toolCallId. Released (and emptied) by the matching tool_call.
+  private pendingToolDeltas = new WeakMap<StreamEntry, Map<string, StoredEvent[]>>()
+  // Newest stored screen snapshot of each terminal surface, by surfaceId.
+  private surfaceOutputs = new WeakMap<StreamEntry, Map<string, StoredEvent>>()
   private flushFn: FlushFn
   private flushIntervalMs: number
   private timeoutMs: number
@@ -163,10 +200,16 @@ export class StreamBuffer {
 
     const sequenced = this.sequenceEvent(entry, event)
     if (!this.coalesceDelta(entry, sequenced)) {
-      // Store a copy so a later coalesced delta never mutates an object that
-      // was already handed to live subscribers.
-      entry.events.push(isDeltaEvent(sequenced) ? { ...sequenced } : sequenced)
+      // Store a copy so later merging or trimming never mutates an object
+      // that was already handed to live subscribers.
+      const field = deltaField(sequenced)
+      const stored: StoredEvent = field ? { ...sequenced } : sequenced
+      if (evt.type === 'agent_ui_tui_output') this.supersedeSurfaceOutput(entry, stored)
+      entry.events.push(stored)
+      if (field === 'inputDelta') this.trackToolDelta(entry, stored)
     }
+    if (evt.type === 'tool_call') this.releaseToolDeltas(entry, evt.toolCallId)
+    else if (evt.type === 'agent_ui_tui_close') this.surfaceOutputs.get(entry)?.delete(String(evt.surfaceId))
 
     if ((evt.type === 'pi_user_entry' || evt.type === 'pi_assistant_entry') && typeof evt.sessionFile === 'string') {
       entry.sessionFile = evt.sessionFile
@@ -311,10 +354,11 @@ export class StreamBuffer {
       // The cursor falls inside a coalesced delta. Replay only the suffix the
       // client has not seen yet so text is never applied twice.
       const next = parts.find(part => part.sequence > afterSequence)
-      if (next) {
-        const suffix: Record<string, unknown> & { eventSequence?: number } = {
-          ...(event as Record<string, unknown>),
-          content: String((event as any).content).slice(next.offset),
+      const field = deltaField(event)
+      if (next && field) {
+        const suffix: StoredEvent = {
+          ...(event as StoredEvent),
+          [field]: String((event as StoredEvent)[field]).slice(next.offset),
         }
         replay.push(suffix)
       }
@@ -357,15 +401,17 @@ export class StreamBuffer {
   }
 
   /**
-   * Merge an adjacent text/thinking delta for the same assistant into the
-   * previous stored event. Live subscribers still receive every delta; only
-   * the replay log and the crash journal shrink. Replay keeps the last
-   * sequence of the merged range so cursors stay monotonic.
+   * Merge an adjacent text/thinking/tool-argument delta for the same assistant
+   * (and tool call) into the previous stored event. Live subscribers still
+   * receive every delta; only the replay log shrinks. Only adjacent events
+   * merge: the merged event takes the last sequence of its range, so merging
+   * across another event would break the log's sequence order.
    */
   private coalesceDelta(entry: StreamEntry, event: unknown & { eventSequence: number }): boolean {
-    if (!isDeltaEvent(event)) return false
+    const field = deltaField(event)
+    if (!field) return false
     const last = entry.events[entry.events.length - 1] as any
-    if (!last || !isDeltaEvent(last)) return false
+    if (!last || deltaField(last) !== field) return false
     const next = event as any
     for (const key of DELTA_IDENTITY_KEYS) {
       if (last[key] !== next[key]) return false
@@ -375,11 +421,66 @@ export class StreamBuffer {
       parts = [{ sequence: Number(last.eventSequence || 0), offset: 0 }]
       this.deltaParts.set(last, parts)
     }
-    const previous = String(last.content ?? '')
+    const previous = String(last[field] ?? '')
     parts.push({ sequence: next.eventSequence, offset: previous.length })
-    last.content = previous + String(next.content ?? '')
+    last[field] = previous + String(next[field] ?? '')
     last.eventSequence = next.eventSequence
+    // The tool name can arrive after the first argument delta; the client
+    // keeps the newest non-empty one, and so does the merged event.
+    if (field === 'inputDelta' && next.toolName) last.toolName = next.toolName
     return true
+  }
+
+  private trackToolDelta(entry: StreamEntry, stored: StoredEvent): void {
+    let pending = this.pendingToolDeltas.get(entry)
+    if (!pending) {
+      pending = new Map()
+      this.pendingToolDeltas.set(entry, pending)
+    }
+    const toolCallId = String(stored.toolCallId)
+    const deltas = pending.get(toolCallId)
+    if (deltas) deltas.push(stored)
+    else pending.set(toolCallId, [stored])
+  }
+
+  /**
+   * tool_call carries the complete input, which replaces whatever the argument
+   * deltas built up. Empty those deltas in the replay log instead of removing
+   * them: the first one still fixes the tool card's position among the
+   * message's segments, and sequences stay untouched.
+   */
+  private releaseToolDeltas(entry: StreamEntry, toolCallId: unknown): void {
+    const pending = this.pendingToolDeltas.get(entry)
+    const deltas = pending?.get(String(toolCallId))
+    if (!pending || !deltas) return
+    pending.delete(String(toolCallId))
+    for (const delta of deltas) {
+      delta.inputDelta = ''
+      this.deltaParts.delete(delta)
+    }
+  }
+
+  /**
+   * Every agent_ui_tui_output carries the whole screen of its surface, and the
+   * client replaces the surface state with it. An older snapshot is therefore
+   * dead weight for a reconnecting page: keep only the newest per surface.
+   * Removing an event leaves a gap in the sequence numbers, which replay
+   * cursors already tolerate (they only compare, never count).
+   */
+  private supersedeSurfaceOutput(entry: StreamEntry, stored: StoredEvent): void {
+    if (typeof stored.surfaceId !== 'string') return
+    let outputs = this.surfaceOutputs.get(entry)
+    if (!outputs) {
+      outputs = new Map()
+      this.surfaceOutputs.set(entry, outputs)
+    }
+    const previous = outputs.get(stored.surfaceId)
+    if (previous) {
+      // The previous snapshot is normally close to the end of the log.
+      const index = entry.events.lastIndexOf(previous)
+      if (index >= 0) entry.events.splice(index, 1)
+    }
+    outputs.set(stored.surfaceId, stored)
   }
 
   private sequenceEvent(entry: StreamEntry, event: unknown): unknown & { eventSequence: number } {
