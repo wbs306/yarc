@@ -5,6 +5,7 @@ import Checkbox from '../ui/Checkbox.vue'
 import { usePaperStore } from '@/stores/paper'
 import { usePrefsStore } from '@/stores/prefs'
 import { useApi } from '@/composables/useApi'
+import { PAPER_JOB_STAGES, applyPaperJobEvent, countPaperJobs, taskTypeLabel, type PaperJobMap } from '@/lib/paper-job-status'
 
 const prefs = usePrefsStore()
 const paperStore = usePaperStore()
@@ -321,7 +322,7 @@ interface TaskFailure {
   message: string
 }
 
-type FailureScope = 'import' | 'processing' | 'summary'
+type FailureScope = 'import' | 'processing' | 'summary' | 'paperJobs'
 
 interface ImportJobStatus {
   jobId: string
@@ -357,6 +358,8 @@ const terminalJobStatuses = new Set(['completed', 'failed'])
 const importJobs = ref<Record<string, ImportJobStatus>>({})
 const importedPaperProcessing = ref<Record<string, ImportedPaperProcessing>>({})
 const summaryTasks = ref<Record<string, PaperTaskStatus>>({})
+// Parse/embedding/metadata jobs outside the import flow (upload, reparse, batch actions).
+const paperJobs = ref<PaperJobMap>({})
 const activeImportJobs = computed(() => Object.values(importJobs.value)
   .filter((job) => !terminalJobStatuses.has(job.status))
 )
@@ -386,6 +389,7 @@ const summaryDoneCount = computed(() => Object.values(summaryTasks.value)
 const summaryFailedCount = computed(() => Object.values(summaryTasks.value)
   .filter((task) => task.failed).length
 )
+const paperJobCounts = computed(() => countPaperJobs(paperJobs.value))
 const activeTaskSummary = computed(() => {
   if (activeImportJobs.value.length) {
     return {
@@ -405,6 +409,16 @@ const activeTaskSummary = computed(() => {
       completed: processingDoneCount.value,
       total: visibleImportedPaperProcessing.value.length,
       failed: processingFailedCount.value,
+    }
+  }
+  if (paperJobCounts.value.active) {
+    return {
+      scope: 'paperJobs' as const,
+      label: '解析',
+      title: 'MinerU 解析、向量生成或元数据任务正在后台队列中执行',
+      completed: paperJobCounts.value.finished,
+      total: paperJobCounts.value.total,
+      failed: paperJobCounts.value.failed,
     }
   }
   if (activeSummaryTasks.value.length) {
@@ -430,6 +444,10 @@ const latestFinishedFailedCount = computed(() => {
     .filter((paper) => paper.jobId === job.jobId && paper.failed)
     .length
   return job.failed + paperFailures
+})
+const latestFinishedPaperJobs = computed(() => {
+  if (!paperJobCounts.value.total || paperJobCounts.value.active) return null
+  return paperJobCounts.value
 })
 const latestFinishedSummary = computed(() => {
   const values = Object.values(summaryTasks.value)
@@ -503,6 +521,14 @@ const mergeImportFailures = (existing: ImportFailure[], incoming: unknown): Impo
 }
 
 const taskFailures = computed<TaskFailure[]>(() => {
+  if (failureScope.value === 'paperJobs') {
+    return Object.values(paperJobs.value).filter((job) => job.failed).map((job) => ({
+      key: `${job.paperId}:${job.jobType}`,
+      title: paperTitle(job.paperId),
+      stage: taskTypeLabel(job.jobType),
+      message: job.error || unknownFailureReason,
+    }))
+  }
   if (failureScope.value === 'summary') {
     return Object.values(summaryTasks.value).filter((task) => task.failed).map((task) => ({
       key: task.paperId,
@@ -548,6 +574,81 @@ const taskFailures = computed<TaskFailure[]>(() => {
   return failures
 })
 
+const isImportedPaperInScope = (paper: ImportedPaperProcessing) =>
+  paper.jobId ? failureJobIds.value.includes(paper.jobId) : failureScope.value === 'processing'
+
+/** Items of the round behind the clicked chip that finished successfully. */
+const roundCompleted = computed(() => {
+  if (failureScope.value === 'paperJobs') {
+    return Object.values(paperJobs.value).filter((job) => job.status === 'completed').map((job) => ({
+      key: `${job.paperId}:${job.jobType}`,
+      title: paperTitle(job.paperId),
+      stage: taskTypeLabel(job.jobType),
+    }))
+  }
+  if (failureScope.value === 'summary') {
+    return Object.values(summaryTasks.value).filter((task) => task.status === 'completed').map((task) => ({
+      key: task.paperId,
+      title: paperTitle(task.paperId),
+      stage: '论文总结',
+    }))
+  }
+  return Object.values(importedPaperProcessing.value)
+    .filter((paper) => isImportedPaperInScope(paper) && paper.parseStatus === 'completed' && paper.embeddingStatus === 'completed')
+    .map((paper) => ({ key: paper.paperId, title: paper.title || paperTitle(paper.paperId), stage: '解析与向量' }))
+})
+
+// Backend queue (persisted tasks) shown in the task panel.
+interface QueueTask {
+  id: string
+  paperId: string
+  type: string
+  paper?: { id: string; title: string } | null
+}
+
+const QUEUE_ACTIVE_LIMIT = 20
+const QUEUE_PENDING_LIMIT = 50
+const queueActive = ref<QueueTask[]>([])
+const queuePending = ref<QueueTask[]>([])
+const queueCounts = ref({ active: 0, pending: 0 })
+const queueLoading = ref(false)
+const queueError = ref('')
+let queueRequestId = 0
+let queueRefreshTimer: ReturnType<typeof setTimeout> | null = null
+
+const queueTaskTitle = (task: QueueTask) => task.paper?.title || paperTitle(task.paperId)
+
+const loadTaskQueue = async () => {
+  const requestId = ++queueRequestId
+  queueLoading.value = true
+  try {
+    const [active, pending, stats] = await Promise.all([
+      api.getTasks('active', QUEUE_ACTIVE_LIMIT, 'asc'),
+      api.getTasks('pending', QUEUE_PENDING_LIMIT, 'asc'),
+      api.getTaskStats(),
+    ])
+    if (requestId !== queueRequestId) return
+    queueActive.value = active.tasks || []
+    queuePending.value = pending.tasks || []
+    queueCounts.value = { active: stats.active, pending: stats.pending }
+    queueError.value = ''
+  } catch {
+    if (requestId === queueRequestId) queueError.value = '无法加载后台任务队列'
+  } finally {
+    if (requestId === queueRequestId) queueLoading.value = false
+  }
+}
+
+// Task status events change the queue; refresh the open panel, coalescing bursts.
+const scheduleTaskQueueRefresh = () => {
+  if (!showTaskFailures.value) return
+  if (queueRefreshTimer) clearTimeout(queueRefreshTimer)
+  queueRefreshTimer = setTimeout(() => {
+    queueRefreshTimer = null
+    void loadTaskQueue()
+  }, 500)
+}
+
 const openTaskFailures = async (scope: FailureScope, jobIds: string[] = []) => {
   if (showTaskFailures.value) {
     showTaskFailures.value = false
@@ -559,6 +660,7 @@ const openTaskFailures = async (scope: FailureScope, jobIds: string[] = []) => {
   failureJobIds.value = jobIds
   taskFailuresLoadError.value = ''
   showTaskFailures.value = true
+  void loadTaskQueue()
   loadingTaskFailures.value = scope === 'import'
   if (scope !== 'import') return
 
@@ -585,7 +687,7 @@ const openTaskFailures = async (scope: FailureScope, jobIds: string[] = []) => {
 
 const openActiveTaskFailures = () => {
   const summary = activeTaskSummary.value
-  if (!summary?.failed) return
+  if (!summary) return
   const jobIds = summary.scope === 'import'
     ? activeImportJobs.value.map((job) => job.jobId)
     : [...activeProcessingJobIds.value]
@@ -627,6 +729,13 @@ const applyImportJobItemCompleted = (event: Event) => {
   if (!paperId || detail.metadataOnly) return
   const jobId = String(detail.jobId || '') || undefined
   const paper = detail.paper || {}
+  // The import chip tracks this paper from now on; drop any job events that
+  // arrived before the import item event to avoid counting it twice.
+  if (Object.values(paperJobs.value).some((job) => job.paperId === paperId)) {
+    paperJobs.value = Object.fromEntries(
+      Object.entries(paperJobs.value).filter(([, job]) => job.paperId !== paperId)
+    )
+  }
   importedPaperProcessing.value = {
     ...importedPaperProcessing.value,
     [paperId]: {
@@ -646,10 +755,16 @@ const dismissSummaryStatus = () => {
   summaryTasks.value = {}
 }
 
+const dismissPaperJobsStatus = () => {
+  showTaskFailures.value = false
+  paperJobs.value = {}
+}
+
 const applyPaperStatusEvent = (event: Event) => {
   const detail = (event as CustomEvent).detail || {}
   const paperId = String(detail.paperId || '')
   if (!paperId) return
+  scheduleTaskQueueRefresh()
 
   const status = String(detail.status || '')
   const at = String(detail.at || new Date().toISOString())
@@ -670,10 +785,16 @@ const applyPaperStatusEvent = (event: Event) => {
   }
 
   const current = importedPaperProcessing.value[paperId]
-  if (!current) return
+  const error = status === 'failed' && typeof detail.error === 'string' ? detail.error : undefined
+  if (!current) {
+    const jobType = String(detail.jobType || '')
+    if (PAPER_JOB_STAGES[jobType] && status) {
+      paperJobs.value = applyPaperJobEvent(paperJobs.value, { paperId, jobType, status, error, at })
+    }
+    return
+  }
 
   const next = { ...current, at }
-  const error = status === 'failed' && typeof detail.error === 'string' ? detail.error : undefined
   if (detail.jobType === 'parse_pdf') {
     next.parseStatus = status
     next.parseError = error
@@ -710,6 +831,8 @@ watch(showTaskFailures, (visible) => {
     document.removeEventListener('keydown', handleTaskFailuresKeydown, true)
     window.removeEventListener('resize', updateTaskFailuresStyle)
     window.removeEventListener('scroll', updateTaskFailuresStyle, true)
+    if (queueRefreshTimer) clearTimeout(queueRefreshTimer)
+    queueRefreshTimer = null
   }
 })
 
@@ -735,6 +858,7 @@ defineExpose({
 })
 
 onUnmounted(() => {
+  if (queueRefreshTimer) clearTimeout(queueRefreshTimer)
   document.removeEventListener('mousedown', handleTaskFailuresOutside)
   document.removeEventListener('keydown', handleTaskFailuresKeydown, true)
   window.removeEventListener('resize', updateTaskFailuresStyle)
@@ -777,10 +901,9 @@ onUnmounted(() => {
           <button
             type="button"
             class="import-status-details"
-            :disabled="!activeTaskSummary.failed"
             :aria-expanded="showTaskFailures"
             aria-controls="task-failures-dropdown"
-            :title="activeTaskSummary.title + (activeTaskSummary.failed ? '；点击查看失败原因' : '')"
+            :title="`${activeTaskSummary.title}；点击查看任务队列${activeTaskSummary.failed ? '和失败原因' : ''}`"
             @mousedown.stop.prevent
             @click.stop.prevent="openActiveTaskFailures"
           >
@@ -796,10 +919,9 @@ onUnmounted(() => {
           <button
             type="button"
             class="import-status-details"
-            :disabled="!latestFinishedFailedCount"
             :aria-expanded="showTaskFailures"
             aria-controls="task-failures-dropdown"
-            :title="latestFinishedFailedCount ? '点击查看导入/解析队列失败原因' : '最近一次 PDF 导入/解析队列已结束'"
+            :title="latestFinishedFailedCount ? '点击查看任务队列和导入/解析失败原因' : '最近一次 PDF 导入/解析已结束；点击查看任务队列'"
             @mousedown.stop.prevent
             @click.stop.prevent="openTaskFailures('import', [latestFinishedImportJob.jobId])"
           >
@@ -817,14 +939,37 @@ onUnmounted(() => {
             @click.stop.prevent="dismissImportJobStatus(latestFinishedImportJob.jobId)"
           >×</button>
         </div>
+        <div v-else-if="latestFinishedPaperJobs" ref="taskStatusRef" class="import-status done" :class="{ failed: latestFinishedPaperJobs.failed }">
+          <button
+            type="button"
+            class="import-status-details"
+            :aria-expanded="showTaskFailures"
+            aria-controls="task-failures-dropdown"
+            :title="latestFinishedPaperJobs.failed ? '点击查看任务队列和解析/向量失败原因' : '最近的解析/向量任务已全部完成；点击查看任务队列'"
+            @mousedown.stop.prevent
+            @click.stop.prevent="openTaskFailures('paperJobs')"
+          >
+            <span class="status-dot"></span>
+            <span class="status-text">{{ latestFinishedPaperJobs.failed ? '解析结束' : '解析完成' }}</span>
+            <strong>{{ latestFinishedPaperJobs.succeeded }}/{{ latestFinishedPaperJobs.total }}</strong>
+            <span v-if="latestFinishedPaperJobs.failed" class="status-failed">失败 {{ latestFinishedPaperJobs.failed }}</span>
+          </button>
+          <button
+            type="button"
+            class="import-status-close"
+            title="关闭解析状态"
+            aria-label="关闭解析状态"
+            @mousedown.stop.prevent
+            @click.stop.prevent="dismissPaperJobsStatus"
+          >×</button>
+        </div>
         <div v-else-if="latestFinishedSummary" ref="taskStatusRef" class="import-status done">
           <button
             type="button"
             class="import-status-details"
-            :disabled="!latestFinishedSummary.failed"
             :aria-expanded="showTaskFailures"
             aria-controls="task-failures-dropdown"
-            :title="latestFinishedSummary.failed ? '点击查看论文总结失败原因' : '最近一次论文总结队列已结束'"
+            :title="latestFinishedSummary.failed ? '点击查看任务队列和论文总结失败原因' : '最近一次论文总结已结束；点击查看任务队列'"
             @mousedown.stop.prevent
             @click.stop.prevent="openTaskFailures('summary')"
           >
@@ -865,21 +1010,62 @@ onUnmounted(() => {
         class="task-failures-dropdown"
         :style="taskFailuresStyle"
         role="region"
-        aria-label="任务失败原因"
+        aria-label="任务队列"
       >
         <div class="task-failures-header">
-          <strong>任务失败原因</strong>
-          <button type="button" class="task-failures-close" aria-label="关闭失败原因" @click="showTaskFailures = false">×</button>
+          <strong>任务队列</strong>
+          <div class="task-queue-header-actions">
+            <span class="task-queue-counts" role="status">
+              {{ queueLoading && !queueActive.length && !queuePending.length ? '加载中…' : `执行中 ${queueCounts.active} · 排队 ${queueCounts.pending}` }}
+            </span>
+            <button type="button" class="task-failures-close" aria-label="关闭任务队列" @click="showTaskFailures = false">×</button>
+          </div>
         </div>
         <div class="task-failures">
-          <p v-if="loadingTaskFailures" class="task-failures-notice" role="status">正在加载完整失败记录...</p>
-          <p v-if="taskFailuresLoadError" class="task-failures-notice" role="alert">{{ taskFailuresLoadError }}</p>
-          <article v-for="failure in taskFailures" :key="failure.key" class="task-failure">
-            <span class="task-failure-stage">{{ failure.stage }}</span>
-            <h4>{{ failure.title }}</h4>
-            <p class="task-failure-message">{{ failure.message }}</p>
-          </article>
-          <p v-if="!loadingTaskFailures && !taskFailures.length" class="task-failures-notice">{{ unknownFailureReason }}</p>
+          <p v-if="queueError" class="task-failures-notice" role="alert">{{ queueError }}</p>
+          <section v-if="taskFailures.length || loadingTaskFailures || taskFailuresLoadError" class="task-queue-section">
+            <h5 class="task-queue-heading failed">失败 {{ taskFailures.length }}</h5>
+            <p v-if="loadingTaskFailures" class="task-failures-notice" role="status">正在加载完整失败记录...</p>
+            <p v-if="taskFailuresLoadError" class="task-failures-notice" role="alert">{{ taskFailuresLoadError }}</p>
+            <article v-for="failure in taskFailures" :key="failure.key" class="task-failure">
+              <span class="task-failure-stage">{{ failure.stage }}</span>
+              <h4>{{ failure.title }}</h4>
+              <p class="task-failure-message">{{ failure.message }}</p>
+            </article>
+          </section>
+          <section v-if="queueActive.length" class="task-queue-section">
+            <h5 class="task-queue-heading">执行中</h5>
+            <ul class="task-queue-list">
+              <li v-for="task in queueActive" :key="task.id" class="task-queue-item">
+                <span class="task-queue-stage running">{{ taskTypeLabel(task.type) }}</span>
+                <span class="task-queue-title" :title="queueTaskTitle(task)">{{ queueTaskTitle(task) }}</span>
+              </li>
+            </ul>
+            <p v-if="queueCounts.active > queueActive.length" class="task-queue-more">另有 {{ queueCounts.active - queueActive.length }} 项正在执行</p>
+          </section>
+          <section v-if="queuePending.length" class="task-queue-section">
+            <h5 class="task-queue-heading">排队中</h5>
+            <ol class="task-queue-list">
+              <li v-for="task in queuePending" :key="task.id" class="task-queue-item">
+                <span class="task-queue-stage">{{ taskTypeLabel(task.type) }}</span>
+                <span class="task-queue-title" :title="queueTaskTitle(task)">{{ queueTaskTitle(task) }}</span>
+              </li>
+            </ol>
+            <p v-if="queueCounts.pending > queuePending.length" class="task-queue-more">另有 {{ queueCounts.pending - queuePending.length }} 项排队中</p>
+          </section>
+          <p
+            v-if="!queueLoading && !queueError && !queueActive.length && !queuePending.length"
+            class="task-failures-notice"
+          >后台没有执行中或排队的任务。</p>
+          <section v-if="roundCompleted.length" class="task-queue-section">
+            <h5 class="task-queue-heading done">本轮已完成 {{ roundCompleted.length }}</h5>
+            <ul class="task-queue-list">
+              <li v-for="item in roundCompleted" :key="item.key" class="task-queue-item">
+                <span class="task-queue-stage done">{{ item.stage }}</span>
+                <span class="task-queue-title" :title="item.title">{{ item.title }}</span>
+              </li>
+            </ul>
+          </section>
         </div>
       </div>
     </Teleport>
@@ -1132,6 +1318,14 @@ onUnmounted(() => {
   border-color: rgba(34, 197, 94, 0.25);
 }
 
+.import-status.done.failed {
+  border-color: rgba(220, 38, 38, 0.3);
+}
+
+.import-status.done.failed .status-dot {
+  background: #dc2626;
+}
+
 .status-dot {
   width: 7px;
   height: 7px;
@@ -1250,6 +1444,95 @@ onUnmounted(() => {
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.task-queue-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.task-queue-counts {
+  color: var(--color-text-muted);
+  font-size: 12px;
+}
+
+.task-queue-section {
+  padding: 10px 12px;
+}
+
+.task-queue-section + .task-queue-section,
+.task-failures-notice + .task-queue-section,
+.task-queue-section + .task-failures-notice {
+  border-top: 1px solid var(--color-border);
+}
+
+.task-queue-section .task-failure,
+.task-queue-section .task-failures-notice {
+  padding: 8px 0;
+}
+
+.task-queue-heading {
+  margin: 0 0 4px;
+  color: var(--color-text-muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.task-queue-heading.failed {
+  color: #dc2626;
+}
+
+.task-queue-heading.done {
+  color: #16a34a;
+}
+
+.task-queue-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.task-queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 3px 0;
+  font-size: 13px;
+}
+
+.task-queue-stage {
+  flex-shrink: 0;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--color-bg-muted);
+  color: var(--color-text-secondary);
+  font-size: 11px;
+}
+
+.task-queue-stage.running {
+  background: rgba(37, 99, 235, 0.12);
+  color: #2563eb;
+}
+
+.task-queue-stage.done {
+  background: rgba(34, 197, 94, 0.12);
+  color: #16a34a;
+}
+
+.task-queue-title {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-queue-more {
+  margin: 4px 0 0;
+  color: var(--color-text-muted);
+  font-size: 12px;
 }
 
 .import-status-close {

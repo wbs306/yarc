@@ -20,6 +20,8 @@ export interface Paper {
   summaryStatus: string
   summary: string | null
   tags: string[]
+  /** Raw paper metadata; `jobError` holds the last failed parse reason. */
+  metadata?: Record<string, unknown> | null
   journal?: string
   venue?: string
   rankings?: { ccf: string | null; sci: string | null }

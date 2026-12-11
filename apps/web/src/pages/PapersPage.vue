@@ -7,6 +7,7 @@ import { useNoteStore, type Note } from '@/stores/note'
 import { useThemeStore } from '@/stores/theme'
 import { useApi, useTemporaryPdfUrl } from '@/composables/useApi'
 import { requestJson } from '@/lib/api-request'
+import { lastParseError, processingBadgeFor, type PaperProcessingBadge } from '@/lib/paper-job-status'
 import { useLiveFiles, type LiveFileClient } from '@/composables/useLiveFiles'
 import { useLatexProjectIndex } from '@/composables/useLatexProjectIndex'
 import { getOfflineWorkspaceTree, putOfflineWorkspaceTree } from '@/lib/offline-workspace-cache'
@@ -3167,6 +3168,17 @@ const statusMap: Record<string, string> = {
   failed: '失败',
 }
 
+// Library rows only flag papers whose processing is unfinished or failed;
+// the task chip in the tab strip reports completion of the current round.
+const paperProcessingBadges = computed(() => {
+  const badges = new Map<string, PaperProcessingBadge>()
+  for (const paper of paperStore.papers) {
+    const badge = processingBadgeFor(paper)
+    if (badge) badges.set(paper.id, badge)
+  }
+  return badges
+})
+
 const currentCategoryLabel = computed(() => {
   if (selectedSearchCategory.value) {
     const cat = searchCategories.value.find(c => c.id === selectedSearchCategory.value)
@@ -6045,6 +6057,12 @@ const showSearchPaperPopup = (paper: any) => {
                   <span v-if="paper.journal || paper.venue" class="paper-venue">{{ paper.journal || paper.venue }}</span>
                   <JournalRankingBadge :journal-name="paper.journal" :venue-name="paper.venue" :rankings="paper.rankings" />
                   <span v-if="paper.createdAt" class="paper-date">添加于 {{ new Date(paper.createdAt).toLocaleDateString() }}</span>
+                  <span
+                    v-if="!isSearchCategoryView && paperProcessingBadges.has(paper.id)"
+                    class="badge paper-status-badge"
+                    :class="`badge-${paperProcessingBadges.get(paper.id)!.tone}`"
+                    :title="paperProcessingBadges.get(paper.id)!.title"
+                  >{{ paperProcessingBadges.get(paper.id)!.label }}</span>
                 </div>
                 <div v-if="paper.tags?.length" class="paper-tags">
                   <span v-for="tag in paper.tags.slice(0, 3)" :key="tag" class="paper-tag">{{ tag }}</span>
@@ -6740,6 +6758,10 @@ const showSearchPaperPopup = (paper: any) => {
             <div class="detail-row">
               <span class="detail-label">解析状态</span>
               <span>{{ statusMap[paperDetails.parseStatus] || paperDetails.parseStatus }}</span>
+            </div>
+            <div v-if="paperDetails.parseStatus === 'failed' && lastParseError(paperDetails)" class="detail-row">
+              <span class="detail-label">失败原因</span>
+              <span>{{ lastParseError(paperDetails) }}</span>
             </div>
             <div v-if="paperDetails.createdAt" class="detail-row">
               <span class="detail-label">上传时间</span>
