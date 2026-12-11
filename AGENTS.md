@@ -270,6 +270,9 @@ pnpm start
 | `SEMANTIC_SCHOLAR_API_KEY` | Semantic Scholar API Key | 空 |
 | `EMBEDDING_API_URL` | Embedding 服务 | `http://localhost:15263/v1/embeddings` |
 | `MINERU_API_URL` | MinerU PDF 解析服务 | `http://localhost:8000` |
+| `MINERU_PROVIDER` | MinerU 解析来源：`local` / `cloud`（官方云端 API） | `local` |
+| `MINERU_API_TOKEN` | 云端模式 MinerU API Token | 空 |
+| `MINERU_CLOUD_MODEL_VERSION` | 云端模型：`vlm` / `pipeline` | `vlm` |
 
 规则：
 

@@ -21,7 +21,14 @@ export const config = {
   papersDir: process.env.PAPERS_DIR || resolve(dataDir, 'papers'),
   projectsDir: process.env.PROJECTS_DIR || resolve(dataDir, 'projects'),
   projectHistoryDir: process.env.PROJECT_HISTORY_DIR || resolve(dataDir, '.project-history'),
+  // MinerU provider: 'local' (self-hosted /file_parse, default) or 'cloud'
+  // (mineru.net precision API). Other values are rejected at parse time.
+  mineruProvider: (process.env.MINERU_PROVIDER || 'local').trim().toLowerCase(),
   mineruApiUrl: process.env.MINERU_API_URL || 'http://localhost:8000',
+  mineruApiToken: process.env.MINERU_API_TOKEN?.trim() || '',
+  mineruCloudApiUrl: process.env.MINERU_CLOUD_API_URL || 'https://mineru.net/api/v4',
+  mineruCloudModelVersion: process.env.MINERU_CLOUD_MODEL_VERSION?.trim() || 'vlm',
+  mineruCloudTimeoutMs: parseInt(process.env.MINERU_CLOUD_TIMEOUT_MS || '1800000'),
   mineruStartCommand: process.env.MINERU_START_COMMAND || '',
   mineruStopCommand: process.env.MINERU_STOP_COMMAND || '',
   mineruStartCwd: process.env.MINERU_START_CWD || undefined,

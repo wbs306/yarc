@@ -129,6 +129,8 @@ pnpm dev
 
 MinerU 和 llama.cpp 默认视为外部服务，不会被 YARC 启动或停止。若配置了按需启动命令，YARC 会在首次请求且健康检查失败时启动该命令；请求队列和活动 lease 都为空后，再等待空闲 TTL，最后执行对应的停止命令或回收自己启动的进程。已经运行的健康服务在没有显式 `*_STOP_COMMAND` 时不会被停止；配置了停止命令则表示明确允许 YARC 接管该 supervisor-managed 服务，并在空闲后停止它。Docker/systemd 等外部 supervisor 必须同时配置 `*_STOP_COMMAND`。llama.cpp 按需托管还需要同时设置 `LLAMA_CPP_ON_DEMAND=true` 和 `LLAMA_CPP_START_COMMAND`。
 
+不部署本地 MinerU 时，可设置 `MINERU_PROVIDER=cloud` 和 `MINERU_API_TOKEN` 改用 MinerU 官方云端精准解析 API（PDF 会上传到 mineru.net，受其文件大小、页数和额度限制）。云端模式默认使用 `vlm` 模型，可用 `MINERU_CLOUD_MODEL_VERSION=pipeline` 切换；此时不会启动或停止本地 MinerU。
+
 也可以用一个命令启动数据库和开发服务：
 
 ```bash
@@ -180,6 +182,11 @@ data/        本地运行数据，默认不纳入 Git
 | `MINERU_START_CWD` | MinerU 启停命令的工作目录 |
 | `MINERU_HEALTH_URL` | MinerU 健康检查地址；留空时从 `MINERU_API_URL` 的 origin 推导 `/health` |
 | `MINERU_START_TIMEOUT_MS` / `MINERU_IDLE_TTL_MS` | MinerU 启动等待超时 / 空闲后停止自有进程的时间 |
+| `MINERU_PROVIDER` | MinerU 解析来源：`local`（默认，本地 `MINERU_API_URL`）或 `cloud`（官方云端 API） |
+| `MINERU_API_TOKEN` | 云端模式的 MinerU API Token |
+| `MINERU_CLOUD_API_URL` | 云端 API 地址，默认 `https://mineru.net/api/v4` |
+| `MINERU_CLOUD_MODEL_VERSION` | 云端模型：`vlm`（默认）或 `pipeline` |
+| `MINERU_CLOUD_TIMEOUT_MS` | 单篇云端解析（上传、排队、解析）的总超时，默认 30 分钟 |
 | `EMBEDDING_API_URL` | Embedding 服务 |
 | `EMBEDDING_MODEL` | Embedding 模型名称 |
 | `EMBEDDING_DIMENSIONS` | 向量维度，需与数据库向量列和模型输出一致 |

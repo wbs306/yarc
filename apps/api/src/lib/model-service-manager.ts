@@ -505,6 +505,9 @@ export const mineruServiceManager = new ModelServiceManager({
   startupTimeoutMs: config.mineruStartTimeoutMs,
   idleTtlMs: config.mineruIdleTtlMs,
   maxConcurrent: 3,
+  // The cloud provider has no local process to manage; leases then act only
+  // as the shared concurrency gate for parse jobs and temporary previews.
+  enabled: config.mineruProvider !== 'cloud',
 })
 
 export const llamaCppServiceManager = new ModelServiceManager({

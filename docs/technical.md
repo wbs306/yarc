@@ -397,6 +397,12 @@ LLAMA_CPP_STOP_COMMAND=systemctl --user stop llama-server.service
 
 使用 Compose 时只操作目标服务，例如 `docker compose ... up -d mineru` / `docker compose ... stop mineru`，不要使用会影响其他服务的 `docker compose down`。MinerU 设置 `MINERU_START_COMMAND` 后启用托管；如果使用 supervisor，还应设置 `MINERU_STOP_COMMAND`。llama.cpp 还必须同时设置 `LLAMA_CPP_ON_DEMAND=true` 和 `LLAMA_CPP_START_COMMAND`，并在 systemd/Docker 场景设置 `LLAMA_CPP_STOP_COMMAND`。按需管理器不负责修改 llama.cpp 的模型路由策略；如需限制多模型常驻，应另外使用 llama.cpp router 的 `--models-max`，并优先使用其自身的 `--sleep-idle-seconds`。
 
+### MinerU 云端解析
+
+`MINERU_PROVIDER=cloud` 时，`mineru.service.ts` 改用 MinerU 官方精准解析 API（`MINERU_CLOUD_API_URL`，默认 `https://mineru.net/api/v4`），需要 `MINERU_API_TOKEN`：先 `POST /file-urls/batch` 申请上传链接（`model_version` 取 `MINERU_CLOUD_MODEL_VERSION`，默认 `vlm`；语言 `en`，开启公式和表格），再把 PDF `PUT` 到签名链接，按 3 秒起、最长 15 秒的间隔轮询 `GET /extract-results/batch/{batch_id}`，`done` 后下载 `full_zip_url`。响应中 `code` 非 0、状态 `failed` 或超过 `MINERU_CLOUD_TIMEOUT_MS` 都会让解析任务失败（`MINERU_ERROR` / `MINERU_TIMEOUT`），错误信息不含 token 和签名链接；轮询和下载的网络错误、429、5xx 会有限重试。超时后云端任务可能仍在运行并计入额度。文件超过 200MB 时在上传前拒绝；页数和每日额度以 MinerU 服务端为准。
+
+云端模式不启动或停止本地 MinerU，`ModelServiceManager` 只作为并发闸门，正式解析任务和临时 PDF 预览仍共享 `maxConcurrentParses`。本地和云端 ZIP 都整理为同一套产物：`mineru/artifacts/` 下的 `paper.md`、`paper_content_list.json`、`paper_content_list_v2.json`、`paper_middle.json`（云端 `layout.json`）和 `images/`，不保存云端附带的原 PDF 副本与 `*_model.json`；`mineru/result.json` 记录 `provider`、`backend`（请求的模型版本；MinerU 实际使用的后端见 `paper_middle.json` 的 `_backend`，例如云端 `vlm` 目前为 `hybrid`）和 `task_id`（云端为 `batch_id`）。下游向量化、摘要和统计无需区分来源。
+
 修改 schema 后执行：
 
 ```bash
@@ -447,6 +453,11 @@ pnpm db:generate
 | `MINERU_START_CWD` | MinerU 启停命令工作目录 | 空 |
 | `MINERU_HEALTH_URL` | MinerU 健康地址；为空时从 API origin 推导 `/health` | 空 |
 | `MINERU_START_TIMEOUT_MS` / `MINERU_IDLE_TTL_MS` | MinerU 启动超时 / 空闲停止 TTL | `120000` / `300000` |
+| `MINERU_PROVIDER` | MinerU 解析来源：`local` 或 `cloud`；其他值会让解析失败 | `local` |
+| `MINERU_API_TOKEN` | 云端模式 API Token | 空 |
+| `MINERU_CLOUD_API_URL` | 云端精准解析 API 地址 | `https://mineru.net/api/v4` |
+| `MINERU_CLOUD_MODEL_VERSION` | 云端模型：`vlm` 或 `pipeline` | `vlm` |
+| `MINERU_CLOUD_TIMEOUT_MS` | 单篇云端解析总超时 | `1800000` |
 | `EMBEDDING_API_URL` | Embedding 服务 | `http://localhost:15263/v1/embeddings` |
 | `EMBEDDING_MODEL` | Embedding 模型名 | `Qwen3-Embedding-8B` |
 | `EMBEDDING_DIMENSIONS` | Embedding 维度 | `1536` |
